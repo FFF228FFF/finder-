@@ -394,7 +394,7 @@ namespace ArtFinder
         {
             var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.TryAddWithoutValidation("User-Agent",
-                $"ArtFinder/3.0 (by {(!string.IsNullOrEmpty(_e621Login) ? _e621Login : "Anonymous")} on e621)");
+                $"ArtFinder/3.1 (by {(!string.IsNullOrEmpty(_e621Login) ? _e621Login : "Anonymous")} on e621)");
             if (!string.IsNullOrEmpty(_cachedBase64Auth))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Basic", _cachedBase64Auth);
             return req;
