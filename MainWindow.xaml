@@ -29,8 +29,6 @@
         </Style>
     </Window.Resources>
 
-    <!-- Имена окна, кнопок «◀» / «Сохранить оригинал» и TxtStatus используются
-         Art Saver (UI Automation) — их тексты и x:Name менять нельзя. -->
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
@@ -79,10 +77,10 @@
                                 Padding="4,2" Margin="0,0,10,0">
                             <StackPanel Orientation="Horizontal">
                                 <Button x:Name="BtnBack" Content="◀" Style="{StaticResource BaseBtn}" MinWidth="36"
-                                        Margin="0,0,2,0" Click="BtnBack_Click" ToolTip="Назад"
-                                        IsEnabled="False" AutomationProperties.AutomationId="BtnBack"/>
+                                        Margin="0,0,2,0" Click="BtnBack_Click" ToolTip="Назад (Alt+←)"
+                                        IsEnabled="False"/>
                                 <Button x:Name="BtnForward" Content="▶" Style="{StaticResource BaseBtn}" MinWidth="36"
-                                        Margin="0,0,2,0" Click="BtnForward_Click" ToolTip="Вперёд"
+                                        Margin="0,0,2,0" Click="BtnForward_Click" ToolTip="Вперёд (Alt+→)"
                                         IsEnabled="False"/>
                                 <Button Content="↺" Style="{StaticResource BaseBtn}" MinWidth="36"
                                         Click="BtnRefresh_Click" ToolTip="Обновить (F5)"/>
@@ -253,8 +251,7 @@
                                 ToolTip="Ctrl+S" Click="BtnSaveCrop_Click"/>
                         <Button x:Name="BtnSaveOriginal" Grid.Column="2" Content="🖼  Сохранить оригинал"
                                 Style="{StaticResource GreenBtn}" Height="40" IsEnabled="False"
-                                ToolTip="Ctrl+Shift+S" Click="BtnSaveOriginal_Click"
-                                AutomationProperties.AutomationId="BtnSaveOriginal"/>
+                                ToolTip="Ctrl+Shift+S" Click="BtnSaveOriginal_Click"/>
                     </Grid>
 
                     <!-- Главный тег -->

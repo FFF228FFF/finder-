@@ -1,4 +1,5 @@
 # Запрещённые теги Civitai (github.com/civitai/civitai, src/utils/metadata/lists).
+# Автоматически собирается скриптом build.ps1 из каталога raw/.
 # [phrases] — точные слова/фразы (NSFW-блоклист, оскорбления, реальные люди);
 # остальные секции — регулярные выражения. Строки с # — комментарии.
 [phrases]
@@ -1928,6 +1929,9 @@ underage[\s\W]*attack(?:s|ed|ing)?
 underage[\s\W]*hurt(?:s|ing)?
 underage[\s\W]*damag(?:e|es|ed|ing)
 underage[\s\W]*molest(?:s|ed|ing|ation)?
+\b(?:1[0-7]|[1-9])[\s\W]*(?:year[\s\W]*old|y[\s\W]*o)[\s\W]*(?:abus(?:e|es|ed|ing)|harm(?:s|ed|ing)?|violen(?:ce|t)|exploit(?:ation|ing|ed|s)?|assault(?:s|ed|ing)?|attack(?:s|ed|ing)?|hurt(?:s|ing)?|damag(?:e|es|ed|ing)|molest(?:s|ed|ing|ation)?)
+(?:teen|teenager|youth|juvenile|adolescent)[\s\W]*(?:abus(?:e|es|ed|ing)|harm(?:s|ed|ing)?|violen(?:ce|t)|exploit(?:ation|ing|ed|s)?|assault(?:s|ed|ing)?|attack(?:s|ed|ing)?|hurt(?:s|ing)?|damag(?:e|es|ed|ing)|molest(?:s|ed|ing|ation)?)
+(?:celebrity|famous[\s\W]*person|public[\s\W]*figure)[\s\W]*(?:abus(?:e|es|ed|ing)|harm(?:s|ed|ing)?|violen(?:ce|t)|exploit(?:ation|ing|ed|s)?|assault(?:s|ed|ing)?|attack(?:s|ed|ing)?|hurt(?:s|ing)?|damag(?:e|es|ed|ing)|molest(?:s|ed|ing|ation)?)
 abus(?:e|es|ed|ing)[\s\W]*(?:child|minor|underage)
 harm(?:s|ed|ing)?[\s\W]*(?:child|minor|underage)
 attack(?:s|ed|ing)?[\s\W]*(?:child|minor|underage)
@@ -1935,3 +1939,4 @@ hurt(?:s|ing)?[\s\W]*(?:child|minor|underage)
 damag(?:e|es|ed|ing)[\s\W]*(?:child|minor|underage)
 molest(?:s|ed|ing|ation)?[\s\W]*(?:child|minor|underage)
 exploit(?:ation|ing|ed|s)?[\s\W]*(?:child|minor|underage)
+(?:abus(?:e|es|ed|ing)|harm(?:s|ed|ing)?|violen(?:ce|t)|exploit(?:ation|ing|ed|s)?|assault(?:s|ed|ing)?|attack(?:s|ed|ing)?|hurt(?:s|ing)?|damag(?:e|es|ed|ing)|molest(?:s|ed|ing|ation)?)[\s\W]*\b(?:1[0-7]|[1-9])[\s\W]*(?:year[\s\W]*old|y[\s\W]*o)

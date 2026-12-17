@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -8,20 +11,16 @@ namespace ArtFinder
     // Отсев тегов, запрещённых Civitai для обучения и генерации.
     // Списки взяты из открытого кода Civitai (src/utils/metadata/lists) и
     // встроены в сборку как Resources/BlockedTags.txt.
-    //
-    // Скорость: тег нормализуется один раз, точные слова/фразы ищутся в
-    // HashSet по n-граммам слов, регулярки скомпилированы и объединены в
-    // одну на секцию, а вердикт по каждому тегу кешируется — повторяющиеся
-    // между постами теги проверяются одним поиском в словаре.
     internal static class TagFilter
     {
+        private const int MaxCacheEntries = 50_000;
+
         private const RegexOptions Opts =
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
 
         private static readonly HashSet<string> Phrases = new(StringComparer.Ordinal);
         private static readonly int MaxPhraseWords;
         private static readonly Regex? YoungNouns, YoungPartial, YoungAdjectives, Harmful;
-        // "15 yo", "12 year old" и т.п. — возраст младше 18
         private static readonly Regex MinorAge = new(@"\b(\d{1,2}) ?(?:yo|y o|years? old|year old)\b", Opts);
         private static readonly ConcurrentDictionary<string, bool> Cache = new(StringComparer.Ordinal);
 
@@ -47,6 +46,7 @@ namespace ArtFinder
             }
 
             if (sections.TryGetValue("phrases", out var phrases))
+            {
                 foreach (var p in phrases)
                 {
                     string n = Normalize(p);
@@ -54,6 +54,7 @@ namespace ArtFinder
                     Phrases.Add(n);
                     MaxPhraseWords = Math.Max(MaxPhraseWords, n.Split(' ').Length);
                 }
+            }
 
             YoungNouns = Build(sections, "young-nouns", wordBounded: true);
             YoungPartial = Build(sections, "young-partial", wordBounded: true);
@@ -68,27 +69,84 @@ namespace ArtFinder
             return new Regex(wordBounded ? @"\b(?:" + alt + @")\b" : alt, Opts);
         }
 
-        // Вызывается при старте в фоне, чтобы загрузка списков и компиляция
-        // регулярок не приходились на первое сохранение.
         public static void Warmup() => IsBlocked("warmup");
 
-        // Теги разделены "\n\n" (формат _currentTags). Возвращает только
-        // разрешённые теги в исходном порядке и число исключённых.
-        public static (string Tags, int Removed) Filter(string tags)
+        // За один проход разделяет теги поста на разрешённые и исключённые,
+        // а также проверяет стыки соседних тегов на запрещённые комбинации (Harmful).
+        public static (List<string> Allowed, List<string> Removed) Partition(string rawTags)
         {
-            if (string.IsNullOrEmpty(tags)) return (tags, 0);
-            var sb = new StringBuilder(tags.Length);
-            int removed = 0;
-            foreach (var tag in tags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
+            var allowed = new List<string>();
+            var removed = new List<string>();
+            if (string.IsNullOrEmpty(rawTags)) return (allowed, removed);
+
+            foreach (var tag in rawTags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries))
             {
-                if (IsBlocked(tag)) { removed++; continue; }
-                if (sb.Length > 0) sb.Append("\n\n");
-                sb.Append(tag);
+                if (IsBlocked(tag)) removed.Add(tag);
+                else allowed.Add(tag);
             }
-            return (sb.ToString(), removed);
+
+            // Дополнительная проверка всей подписи целиком: если два отдельных тега
+            // в сумме образуют запрещённую комбинацию из секции [harmful], исключаем виновные теги.
+            if (Harmful != null && allowed.Count > 1)
+            {
+                RemoveCrossTagHarmfulMatches(allowed, removed);
+            }
+
+            return (allowed, removed);
         }
 
-        public static bool IsBlocked(string tag) => Cache.GetOrAdd(tag, Check);
+        private static void RemoveCrossTagHarmfulMatches(List<string> allowed, List<string> removed)
+        {
+            if (Harmful == null) return;
+
+            var normTags = new string[allowed.Count];
+            var offsets = new (int Start, int End)[allowed.Count];
+            var sb = new StringBuilder(allowed.Count * 12);
+
+            for (int i = 0; i < allowed.Count; i++)
+            {
+                if (sb.Length > 0) sb.Append(", ");
+                int start = sb.Length;
+                string n = Normalize(allowed[i]);
+                normTags[i] = n;
+                sb.Append(n);
+                offsets[i] = (start, sb.Length);
+            }
+
+            string combined = sb.ToString();
+            var matches = Harmful.Matches(combined);
+            if (matches.Count == 0) return;
+
+            var dropIndices = new HashSet<int>();
+            foreach (Match m in matches)
+            {
+                int mStart = m.Index;
+                int mEnd = m.Index + m.Length;
+                for (int i = 0; i < offsets.Length; i++)
+                {
+                    if (offsets[i].End > mStart && offsets[i].Start < mEnd)
+                        dropIndices.Add(i);
+                }
+            }
+
+            if (dropIndices.Count == 0) return;
+
+            var filtered = new List<string>(allowed.Count - dropIndices.Count);
+            for (int i = 0; i < allowed.Count; i++)
+            {
+                if (dropIndices.Contains(i)) removed.Add(allowed[i]);
+                else filtered.Add(allowed[i]);
+            }
+            allowed.Clear();
+            allowed.AddRange(filtered);
+        }
+
+        public static bool IsBlocked(string tag)
+        {
+            if (Cache.TryGetValue(tag, out bool cached)) return cached;
+            if (Cache.Count >= MaxCacheEntries) Cache.Clear();
+            return Cache.GetOrAdd(tag, Check);
+        }
 
         private static bool Check(string tag)
         {
@@ -109,19 +167,22 @@ namespace ArtFinder
             if (YoungAdjectives?.IsMatch(n) == true && YoungPartial?.IsMatch(n) == true) return true;
             if (Harmful?.IsMatch(n) == true) return true;
 
-            var age = MinorAge.Match(n);
-            return age.Success && int.Parse(age.Groups[1].Value) < 18;
+            foreach (Match age in MinorAge.Matches(n))
+            {
+                if (int.TryParse(age.Groups[1].Value, out int years) && years < 18)
+                    return true;
+            }
+            return false;
         }
 
-        // Нижний регистр; всё, кроме букв и цифр (включая "_" из тегов
-        // e621/rule34), становится одиночным пробелом.
+        // Нижний регистр; всё, кроме букв, цифр и суррогатов эмодзи, становится одиночным пробелом.
         private static string Normalize(string s)
         {
             var sb = new StringBuilder(s.Length);
             bool space = false;
             foreach (char c in s)
             {
-                if (char.IsLetterOrDigit(c))
+                if (char.IsLetterOrDigit(c) || char.IsSurrogate(c))
                 {
                     if (space && sb.Length > 0) sb.Append(' ');
                     space = false;

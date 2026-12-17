@@ -4,3 +4,4 @@ obj/
 *.user
 *.WebView2/
 publish/
+raw/

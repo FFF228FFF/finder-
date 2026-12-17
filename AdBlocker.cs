@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using ArtFinder.Tools;
 
 namespace ArtFinder
 {
@@ -15,10 +17,9 @@ namespace ArtFinder
     ///   2. badware.txt              — вредоносные/навязчивые ресурсы
     ///   3. annoyances-others.txt    — прочий раздражающий контент
     ///
-    /// Жёсткий хардкод известных adult-рекламных сетей работает независимо от загрузки
-    /// (см. ShouldBlock: проверка хардкода не зависит от IsLoaded).
+    /// Жёсткий хардкод известных adult-рекламных сетей работает независимо от загрузки.
     /// </summary>
-    internal class AdBlocker
+    internal sealed class AdBlocker
     {
         private static readonly string CacheDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -26,7 +27,6 @@ namespace ArtFinder
 
         private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(24);
 
-        // Рабочие URL (проверено: отдают 200 с github raw)
         private static readonly (string local, string url)[] FilterSources =
         {
             ("ublock_filters.txt",
@@ -38,83 +38,54 @@ namespace ArtFinder
         };
 
         // Хардкод — работает сразу, до загрузки списков
-        // Рекламные сети, активно используемые на e621 и rule34
         private static readonly HashSet<string> HardcodedDomains = new(StringComparer.OrdinalIgnoreCase)
         {
-            // Exoclick — основная рекламная сеть на rule34
             "exoclick.com", "syndication.exoclick.com", "ads.exoclick.com",
             "static.exoclick.com", "d1z76rl0rp8j4v.cloudfront.net",
-            // TrafficJunky — pornhub/mindgeek сеть
             "trafficjunky.net", "trafficjunky.com",
-            // JuicyAds
             "juicyads.com", "ads.juicyads.com",
-            // e621 собственная реклама
             "rv.e621.net",
-            // Ero-advertising
             "ero-advertising.com", "adspaces.ero-advertising.com",
-            // AdSpyglass
             "adspyglass.com",
-            // PlugRush
             "plugrush.com",
-            // AdultForce
             "adultforce.com",
-            // Fap Traffic
             "fap-traffic.com",
-            // PopAds
             "popads.net", "popadvert.com",
-            // PropellerAds
             "propellerads.com", "propellerclick.com",
-            // TrafficStars
             "trafficstars.com",
-            // AdXpansion
             "adxpansion.com",
-            // FuckingFast (хостинг видео-рекламы)
             "fuckingfast.net",
-            // AppNexus/Xandr
             "adnxs.com",
-            // общие трекеры
             "googletagmanager.com", "google-analytics.com",
             "doubleclick.net", "googlesyndication.com",
         };
 
-        // Набор правил строится целиком в фоне и подменяется одной ссылкой,
-        // поэтому ShouldBlock (UI-поток) никогда не видит его наполовину.
         private sealed class RuleSet
         {
             public readonly HashSet<string> Domains = new(StringComparer.OrdinalIgnoreCase);
-            // Правила с путём, сгруппированные по хосту правила: для URL
-            // проверяются только правила его хоста и родительских доменов,
-            // а не все сотни регулярок подряд.
             public readonly Dictionary<string, List<Regex>> PathRules = new(StringComparer.OrdinalIgnoreCase);
             public int PathRuleCount;
         }
 
-        private RuleSet? _rules;
+        private volatile RuleSet? _rules;
 
         public bool IsLoaded  => _rules != null;
-        public int  RuleCount => _rules == null ? 0 : _rules.Domains.Count + _rules.PathRuleCount;
+        public int  RuleCount => _rules is { } r ? r.Domains.Count + r.PathRuleCount : 0;
 
-        // ────────────────────────────────────────────────
-        //  Публичный API
-        // ────────────────────────────────────────────────
-        public async Task InitAsync()
+        public async Task InitAsync(HttpClient http)
         {
             Directory.CreateDirectory(CacheDir);
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-            http.DefaultRequestHeaders.Add("User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
-
-            var ready = new List<string>();
-            foreach (var (localName, url) in FilterSources)
+            // Параллельная загрузка всех трёх списков через общий HttpClient
+            var tasks = FilterSources.Select(async src =>
             {
-                string localPath = Path.Combine(CacheDir, localName);
-                if (await EnsureCachedAsync(http, localPath, url))
-                    ready.Add(localPath);
-            }
+                string localPath = Path.Combine(CacheDir, src.local);
+                return await EnsureCachedAsync(http, localPath, src.url) ? localPath : null;
+            });
 
+            var ready = (await Task.WhenAll(tasks)).Where(p => p != null).Cast<string>().ToList();
             if (ready.Count == 0)
-                throw new Exception("Ни один фильтр-лист не удалось загрузить");
+                throw new InvalidOperationException("Ни один фильтр-лист не удалось загрузить");
 
             // Разбор ~1 МБ текста и сборка регулярок — вне UI-потока
             var rules = await Task.Run(() =>
@@ -127,46 +98,47 @@ namespace ArtFinder
         }
 
         /// <summary>
-        /// Проверяет, должен ли URL быть заблокирован.
-        /// Хардкод работает всегда; динамические правила — после InitAsync.
+        /// Проверяет уже разобранный Uri без повторной аллокации объекта Uri на каждый запрос браузера.
         /// </summary>
-        public bool ShouldBlock(string url)
+        public bool ShouldBlock(Uri uri)
         {
-            if (string.IsNullOrEmpty(url)) return false;
+            if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                return false;
 
-            string host = TryGetHost(url);
+            string host = uri.Host;
+            if (string.IsNullOrEmpty(host))
+                return false;
 
-            // 1. Хардкод (мгновенно)
-            if (!string.IsNullOrEmpty(host) && IsBlockedByHardcode(host))
+            // 1. Хардкод (мгновенно, регистронезависимо)
+            if (IsBlockedByHardcode(host))
                 return true;
 
             // 2. Загруженные списки
             var rules = _rules;
-            if (rules == null || string.IsNullOrEmpty(host)) return false;
+            if (rules == null) return false;
 
-            // host, затем родительские домены: a.b.example.com → b.example.com → example.com
+            string? fullUrl = null;
             for (string h = host; ; )
             {
                 if (rules.Domains.Contains(h)) return true;
                 if (rules.PathRules.TryGetValue(h, out var list))
+                {
+                    fullUrl ??= uri.AbsoluteUri;
                     foreach (var rx in list)
                     {
-                        try { if (rx.IsMatch(url)) return true; }
+                        try { if (rx.IsMatch(fullUrl)) return true; }
                         catch (RegexMatchTimeoutException) { /* патологический шаблон — пропускаем */ }
                     }
+                }
                 int dot = h.IndexOf('.');
                 if (dot < 0 || dot == h.Length - 1) return false;
                 h = h[(dot + 1)..];
             }
         }
 
-        // ────────────────────────────────────────────────
-        //  Внутренние методы
-        // ────────────────────────────────────────────────
         private static bool IsBlockedByHardcode(string host)
         {
             if (HardcodedDomains.Contains(host)) return true;
-            // Проверяем суффиксы: sub.exoclick.com → exoclick.com
             int dot = host.IndexOf('.');
             while (dot >= 0 && dot < host.Length - 1)
             {
@@ -178,24 +150,25 @@ namespace ArtFinder
 
         private static async Task<bool> EnsureCachedAsync(HttpClient http, string localPath, string url)
         {
-            // Свежий кеш — используем без скачивания
             if (File.Exists(localPath) &&
                 DateTime.UtcNow - File.GetLastWriteTimeUtc(localPath) < CacheTtl)
                 return true;
 
             try
             {
-                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                if (!resp.IsSuccessStatusCode) return File.Exists(localPath); // вернём старый кеш
+                using var req = new HttpRequestMessage(HttpMethod.Get, url);
+                req.Headers.TryAddWithoutValidation("User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
 
-                using var net = await resp.Content.ReadAsStreamAsync();
-                using var fs  = File.Create(localPath);
-                await net.CopyToAsync(fs);
+                using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                if (!resp.IsSuccessStatusCode) return File.Exists(localPath);
+
+                await using var net = await resp.Content.ReadAsStreamAsync();
+                await AtomicFile.WriteStreamAsync(localPath, net, overwrite: true);
                 return true;
             }
             catch
             {
-                // Если старый кеш есть — продолжаем с ним
                 return File.Exists(localPath);
             }
         }
@@ -208,35 +181,28 @@ namespace ArtFinder
             {
                 string line = rawLine.Trim();
 
-                // Пропускаем: комментарии, whitelist (@@), CSS-правила, пустые
                 if (line.Length == 0
                     || line[0] == '!'
-                    || line.StartsWith("@@")
-                    || line.Contains("##")
-                    || line.Contains("#@#")
-                    || line.Contains("#?#")
-                    || line.Contains("+js("))   // cosmetické skripty — не нужны
+                    || line.StartsWith("@@", StringComparison.Ordinal)
+                    || line.Contains("##", StringComparison.Ordinal)
+                    || line.Contains("#@#", StringComparison.Ordinal)
+                    || line.Contains("#?#", StringComparison.Ordinal)
+                    || line.Contains("+js(", StringComparison.Ordinal))
                     continue;
 
-                // Опции ($script,$domain=...,$popup,...) нельзя просто отбросить:
-                // многие из них сужают правило (только на сайте X, только для
-                // попапов, только для IP Y). Без них правило вида
-                // "||com/$doc,ipaddress=..." превращалось в блокировку всех .com.
                 int dollar = line.IndexOf('$');
                 if (dollar > 0 && !HasOnlySafeOptions(line[(dollar + 1)..]))
                     continue;
                 string cleanLine = dollar > 0 ? line[..dollar] : line;
 
-                // ||domain.com^ без пути — добавляем в быстрый HashSet
-                if (cleanLine.StartsWith("||") && cleanLine.EndsWith("^"))
+                if (cleanLine.StartsWith("||", StringComparison.Ordinal) && cleanLine.EndsWith('^'))
                 {
                     string domain = cleanLine[2..^1];
                     if (IsValidDomain(domain)) set.Domains.Add(domain);
                     continue;
                 }
 
-                // ||domain.com/path... и |https://... — конвертируем в Regex
-                if (cleanLine.StartsWith("|"))
+                if (cleanLine.StartsWith('|'))
                 {
                     var rule = ToRegex(cleanLine);
                     if (rule == null) continue;
@@ -249,10 +215,6 @@ namespace ArtFinder
             }
         }
 
-        // Опции, которые только ограничивают тип ресурса. Если их игнорировать,
-        // правило блокирует чуть больше типов, но на том же адресе — безопасно.
-        // Всё остальное (domain=, popup, redirect, csp, removeparam, ipaddress=,
-        // badfilter, 1p, отрицания ~...) меняет смысл правила — такие пропускаем.
         private static readonly HashSet<string> SafeOptions = new(StringComparer.OrdinalIgnoreCase)
         {
             "script", "image", "stylesheet", "css", "xhr", "xmlhttprequest",
@@ -268,30 +230,28 @@ namespace ArtFinder
             return true;
         }
 
-        // Хост правила: "ads.example.com" — только буквы/цифры/дефисы и
-        // минимум одна точка (отсекает "||com/", "||ad*/" и т.п.).
         private static readonly Regex HostRegex = new(
-            @"^[a-z0-9-]+(\.[a-z0-9-]+)+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            @"^[a-z0-9-]+(\.[a-z0-9-]+)+$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly char[] HostStopChars = { '/', '^', '*', ':', '?', '|' };
 
         private static string RuleHost(string rest)
         {
-            int end = rest.IndexOfAny(new[] { '/', '^', '*', ':', '?', '|' });
+            int end = rest.IndexOfAny(HostStopChars);
             return end < 0 ? rest : rest[..end];
         }
 
-        // Возвращает хост правила (ключ индекса) и регулярку для полного URL
         private static (string host, Regex rx)? ToRegex(string pattern)
         {
             try
             {
-                // Завершающий "|" — якорь конца адреса
-                bool endAnchor = pattern.Length > 2 && pattern.EndsWith('|') && !pattern.EndsWith("||");
+                bool endAnchor = pattern.Length > 2 && pattern.EndsWith('|') && !pattern.EndsWith("||", StringComparison.Ordinal);
                 if (endAnchor) pattern = pattern[..^1];
 
                 string p, host;
-                if (pattern.StartsWith("||"))
+                if (pattern.StartsWith("||", StringComparison.Ordinal))
                 {
-                    // ||domain.com/path → ^scheme://([sub.]*)domain.com/path
                     string rest = pattern[2..];
                     host = RuleHost(rest);
                     if (!HostRegex.IsMatch(host)) return null;
@@ -299,7 +259,6 @@ namespace ArtFinder
                 }
                 else
                 {
-                    // |https://domain.com/path → ^https://domain.com/path
                     string rest = pattern[1..];
                     int scheme = rest.IndexOf("://", StringComparison.Ordinal);
                     if (scheme <= 0) return null;
@@ -309,13 +268,10 @@ namespace ArtFinder
                 }
                 if (endAnchor) p += "$";
 
-                // Без RegexOptions.Compiled: на один URL теперь проверяются
-                // единицы правил, а компиляция сотен регулярок стоила ~1 с
-                // на первых запросах и вызывала ложные таймауты.
                 var rx = new Regex(p,
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
                     TimeSpan.FromMilliseconds(50));
-                return (host.ToLowerInvariant(), rx);
+                return (host, rx);
             }
             catch { return null; }
         }
@@ -326,11 +282,5 @@ namespace ArtFinder
                 .Replace(@"\^", @"(?:[/?&:=]|$)");
 
         private static bool IsValidDomain(string s) => HostRegex.IsMatch(s);
-
-        private static string TryGetHost(string url)
-        {
-            try { return new Uri(url).Host.ToLowerInvariant(); }
-            catch { return ""; }
-        }
     }
 }

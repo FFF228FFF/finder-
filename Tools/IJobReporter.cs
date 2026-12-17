@@ -1,5 +1,8 @@
+using System;
 using System.IO;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ArtFinder.Tools
 {
@@ -12,7 +15,7 @@ namespace ArtFinder.Tools
         void Report(int done, int total, string? text = null);
     }
 
-    // Чтение текстовых описаний датасета в любой из встречающихся кодировок
+    // Чтение текстовых описаний датасета в любой из встречающихся кодировок и атомарная запись файлов
     internal static class TextCodec
     {
         static TextCodec() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -32,13 +35,85 @@ namespace ArtFinder.Tools
             try { return (StrictUtf8.GetString(raw), "UTF-8"); }
             catch (DecoderFallbackException) { return (Encoding.GetEncoding(1251).GetString(raw), "CP1251"); }
         }
+    }
 
-        // Запись через временный файл: при сбое исходный файл не портится
-        public static void WriteAtomic(string path, byte[] data)
+    // Единая атомарная запись через временный .part-файл с гарантированной очисткой при сбое
+    internal static class AtomicFile
+    {
+        private static string TempPath(string path) => $"{path}.{Guid.NewGuid():N}.part";
+
+        public static void Write(string path, Action<FileStream> writeAction, bool overwrite = true)
         {
-            string tmp = path + ".part";
-            File.WriteAllBytes(tmp, data);
-            File.Move(tmp, path, overwrite: true);
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = TempPath(path);
+            try
+            {
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536))
+                {
+                    writeAction(fs);
+                }
+                File.Move(tmp, path, overwrite);
+            }
+            finally
+            {
+                TryDelete(tmp);
+            }
+        }
+
+        public static void WriteBytes(string path, byte[] data, bool overwrite = true) =>
+            Write(path, fs => fs.Write(data, 0, data.Length), overwrite);
+
+        public static async Task WriteStreamAsync(string path, Stream source, bool overwrite = true, CancellationToken ct = default)
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = TempPath(path);
+            try
+            {
+                await using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                     bufferSize: 81920, useAsync: true))
+                {
+                    await source.CopyToAsync(fs, ct);
+                }
+                File.Move(tmp, path, overwrite);
+            }
+            finally
+            {
+                TryDelete(tmp);
+            }
+        }
+
+        public static async Task WriteBytesAsync(string path, ReadOnlyMemory<byte> data, bool overwrite = true)
+        {
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = TempPath(path);
+            try
+            {
+                await using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                                                     bufferSize: 65536, useAsync: true))
+                {
+                    await fs.WriteAsync(data, CancellationToken.None);
+                }
+                File.Move(tmp, path, overwrite);
+            }
+            finally
+            {
+                TryDelete(tmp);
+            }
+        }
+
+        public static Task WriteTextAsync(string path, string text, Encoding encoding, bool overwrite = true) =>
+            WriteBytesAsync(path, encoding.GetBytes(text), overwrite);
+
+        private static void TryDelete(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch { /* игнорируем ошибку очистки временного файла */ }
         }
     }
 }

@@ -1,11 +1,16 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,43 +18,47 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using ArtFinder.Tools;
 using Microsoft.Web.WebView2.Core;
 
 namespace ArtFinder
 {
     public partial class MainWindow : Window
     {
+        private const double DefaultLockedSize = 512;
+        private const string BrowserUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
         // ──────── Состояние ────────
         private string _currentSite = "e621";
         private string _savePath = "";
         private string _mainTag = "";
         private bool _lockCropSize = false;
-        private double _lockedW = 512, _lockedH = 512; // в пикселях картинки
+        private double _lockedW = DefaultLockedSize, _lockedH = DefaultLockedSize; // в пикселях картинки
 
         // Учётные данные
         private string _e621Login = "";
         private string _e621ApiKey = "";
-
-        // Кешированный Base64 для e621 Basic Auth (WebResourceRequested + HttpClient)
         private string _cachedBase64Auth = "";
 
         // Блокировщик рекламы (списки uBlock Origin + хардкод известных сетей)
         private readonly AdBlocker _adBlocker = new();
-
-        // Хранилище для среды WebView2, чтобы вызывать CreateWebResourceResponse
         private CoreWebView2Environment? _webViewEnv;
 
         private string _currentImageFileName = "";
         private string _currentTags = "";
-        // Исходный файл как скачан — «Сохранить оригинал» пишет его без перекодирования
+        // Кеш отфильтрованных тегов текущего поста, чтобы ввод главного тега не гонял TagFilter заново
+        private string? _partitionedSourceTags;
+        private List<string> _cachedAllowedTags = new();
+        private List<string> _cachedRemovedTags = new();
+
         private byte[] _currentOriginalBytes = Array.Empty<byte>();
         private string _currentOriginalExt = "";
 
-        // Защита от гонки: при быстром переходе между постами ответы приходят
-        // в произвольном порядке. Применяется только результат последней
-        // загрузки, предыдущая отменяется.
         private int _loadVersion;
         private CancellationTokenSource? _loadCts;
+        private bool _isSavingArt;
+        private bool _allowImmediateClose;
 
         // Кроп
         private bool _isDragging = false;
@@ -60,7 +69,7 @@ namespace ArtFinder
         private static readonly Regex E621PostRegex = new(@"e621\.net/posts/(\d+)", RegexOptions.Compiled);
         private static readonly Regex Rule34IdRegex = new(@"[?&]id=(\d+)", RegexOptions.Compiled);
 
-        // HttpClient — один на всё приложение, без глобального Authorization
+        // HttpClient — один на всё приложение, пул рассчитан на параллельную закачку с CDN
         private static readonly HttpClient _http;
         static MainWindow()
         {
@@ -68,7 +77,8 @@ namespace ArtFinder
             {
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
                 PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
-                MaxConnectionsPerServer = 4
+                MaxConnectionsPerServer = 8,
+                AutomaticDecompression = DecompressionMethods.All
             })
             { Timeout = TimeSpan.FromSeconds(60) };
         }
@@ -86,19 +96,41 @@ namespace ArtFinder
 
             SourceInitialized += (s, e) => WindowTheme.ApplyDark(this);
 
-            // Главный тег сохраняется не на каждое нажатие, а через паузу после ввода
             _saveSettingsTimer.Tick += (s, e) => { _saveSettingsTimer.Stop(); SaveSettings(); };
-            // При закрытии сохраняются и размер/положение окна, и ширина панелей
-            Closing += (s, e) => { _jobCts?.Cancel(); _saveSettingsTimer.Stop(); SaveSettings(); };
+            Closing += OnWindowClosing;
 
-            // Списки запрещённых тегов грузятся и компилируются в фоне заранее,
-            // чтобы первое сохранение не ждало
+            // Прогрев списков запрещённых тегов в фоне заранее
             _ = Task.Run(TagFilter.Warmup);
 
             InitWebView();
         }
 
         private readonly DispatcherTimer _saveSettingsTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
+
+        private async void OnWindowClosing(object? sender, CancelEventArgs e)
+        {
+            _saveSettingsTimer.Stop();
+            SaveSettings();
+
+            if (_allowImmediateClose || _activeJobTask == null || _activeJobTask.IsCompleted)
+            {
+                _jobCts?.Cancel();
+                return;
+            }
+
+            // Дожидаемся завершения текущей атомарной записи фоновой задачи перед выходом
+            e.Cancel = true;
+            _jobCts?.Cancel();
+            SetStatus("⏳ Завершение фоновой записи…");
+            try
+            {
+                await Task.WhenAny(_activeJobTask, Task.Delay(3000));
+            }
+            catch { }
+
+            _allowImmediateClose = true;
+            Close();
+        }
 
         // ════════════════════════════════════════════════
         //  WEBVIEW2
@@ -107,16 +139,15 @@ namespace ArtFinder
         {
             try
             {
-                // Тёмный фон до первой отрисовки страницы — без белой вспышки
                 WebView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 0x0B, 0x0B, 0x10);
 
                 _webViewEnv = await CoreWebView2Environment.CreateAsync();
                 await WebView.EnsureCoreWebView2Async(_webViewEnv);
 
-                // Сайты с тёмной темой по prefers-color-scheme включат её сами
                 WebView.CoreWebView2.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
 
-                WebView.CoreWebView2.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                WebView.CoreWebView2.AddWebResourceRequestedFilter("http://*", CoreWebView2WebResourceContext.All);
+                WebView.CoreWebView2.AddWebResourceRequestedFilter("https://*", CoreWebView2WebResourceContext.All);
                 WebView.CoreWebView2.WebResourceRequested += OnWebResourceRequested;
                 WebView.SourceChanged += OnSourceChanged;
                 WebView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
@@ -126,7 +157,6 @@ namespace ArtFinder
                 UpdateHttpAuth();
                 NavigateTo("e621");
 
-                // Загружаем фильтр-листы в фоне — не блокируем старт
                 _ = InitAdBlockerAsync();
             }
             catch (Exception ex)
@@ -141,9 +171,7 @@ namespace ArtFinder
             try
             {
                 SetStatus("⏳ Загрузка фильтров рекламы...");
-                // Хардкод-блокировка уже активна с первого запроса (см. OnWebResourceRequested);
-                // здесь лишь догружаются расширенные списки uBlock Origin.
-                await _adBlocker.InitAsync();
+                await _adBlocker.InitAsync(_http);
                 SetStatus($"✅ AdBlock: {_adBlocker.RuleCount:N0} правил загружено");
                 ClearStatusLater(2500);
             }
@@ -154,40 +182,35 @@ namespace ArtFinder
             }
         }
 
-        // Перехват запросов WebView2: блокируем рекламу, добавляем Basic Auth для e621
         private void OnWebResourceRequested(object? s, CoreWebView2WebResourceRequestedEventArgs args)
         {
             try
             {
-                string url = args.Request.Uri;
+                if (_webViewEnv == null || !Uri.TryCreate(args.Request.Uri, UriKind.Absolute, out var uri))
+                    return;
 
-                if (_webViewEnv == null || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return;
+                if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+                    return;
 
-                // Защита: никогда не блокируем запросы к самому API сайтов.
-                // Сравнивается именно хост, а не подстрока всего адреса —
-                // иначе "https://ads.example/?ref=e621.net/posts" проходил бы мимо фильтра.
+                bool isE621Host = uri.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase);
                 bool isSiteApi = uri.Host.Equals("api.rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
-                                 (uri.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) &&
-                                  uri.AbsolutePath.StartsWith("/posts", StringComparison.OrdinalIgnoreCase));
+                                 (isE621Host && uri.AbsolutePath.StartsWith("/posts", StringComparison.OrdinalIgnoreCase));
 
-                // ── Блокировка рекламы ───────────────────────────────────────────
-                // ShouldBlock сам проверяет хардкод-список немедленно (не зависит
-                // от IsLoaded) и дополнительно — загруженные фильтр-листы, когда
-                // они готовы. Отдельный дублирующий список здесь не нужен.
-                if (!isSiteApi && _adBlocker.ShouldBlock(url))
+                if (!isSiteApi && _adBlocker.ShouldBlock(uri))
                 {
-                    args.Response = _webViewEnv.CreateWebResourceResponse(new MemoryStream(), 403, "Forbidden", "Content-Type: text/plain");
+                    args.Response = _webViewEnv.CreateWebResourceResponse(
+                        Stream.Null, 403, "Forbidden", "Content-Type: text/plain");
                     return;
                 }
 
-                // ── Авторизация e621 ────────────────────────────────────────────
-                // Только сам e621.net по HTTPS: логин и ключ не должны уходить
-                // на хосты вроде "e621.net.evil.com" или в чужие запросы,
-                // где "e621.net" встречается лишь в параметрах.
+                // Basic Auth отправляется строго на сам e621.net по HTTPS для страниц/API сайта (без статики и чужих поддоменов)
                 if (_currentSite == "e621" &&
+                    isE621Host &&
                     uri.Scheme == Uri.UriSchemeHttps &&
-                    uri.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrEmpty(_cachedBase64Auth))
+                    !string.IsNullOrEmpty(_cachedBase64Auth) &&
+                    (args.ResourceContext is CoreWebView2WebResourceContext.Document
+                        or CoreWebView2WebResourceContext.XmlHttpRequest
+                        or CoreWebView2WebResourceContext.Fetch))
                 {
                     args.Request.Headers.SetHeader("Authorization", $"Basic {_cachedBase64Auth}");
                 }
@@ -201,8 +224,6 @@ namespace ArtFinder
             if (!TxtAddress.IsKeyboardFocused) TxtAddress.Text = url;
             UpdateSaverSearch(url);
 
-            // Сайт определяется по адресу, а не только по кнопкам: если перейти
-            // на другой сайт по ссылке, режим (авторизация, разбор поста) следует за ним.
             string? site = SiteOf(url);
             if (site != null && site != _currentSite)
             {
@@ -216,26 +237,23 @@ namespace ArtFinder
                 var m = E621PostRegex.Match(url);
                 if (m.Success) _ = LoadE621Async(m.Groups[1].Value);
             }
-            // rule34 обрабатывается в OnNavigationCompleted — данные читаются
-            // прямо из DOM страницы, а на момент SourceChanged он ещё не готов.
         }
 
-        // Для rule34 арт и теги берутся напрямую со страницы поста, поэтому
-        // нужен момент, когда DOM уже полностью загружен (в отличие от
-        // SourceChanged, который срабатывает раньше).
         private void OnNavigationCompleted(object? s, CoreWebView2NavigationCompletedEventArgs e)
         {
             if (!e.IsSuccess || _currentSite != "rule34") return;
 
             string url = WebView.Source?.ToString() ?? "";
-            if (!url.Contains("page=post") || !url.Contains("s=view")) return;
+            if (!url.Contains("page=post", StringComparison.OrdinalIgnoreCase) ||
+                !url.Contains("s=view", StringComparison.OrdinalIgnoreCase))
+                return;
 
             var m = Rule34IdRegex.Match(url);
             if (m.Success) _ = LoadRule34Async(m.Groups[1].Value);
         }
 
         // ════════════════════════════════════════════════
-        //  ПЕРЕКЛЮЧЕНИЕ САЙТОВ
+        //  ПЕРЕКЛЮЧЕНИЕ САЙТОВ И НАВИГАЦИЯ
         // ════════════════════════════════════════════════
         private void NavigateTo(string site)
         {
@@ -278,8 +296,6 @@ namespace ArtFinder
         private void BtnRefresh_Click(object s, RoutedEventArgs e) => WebView.Reload();
 
         // ── Адресная строка ──
-        // Адрес открывается как есть; всё остальное считается тегами и ищется
-        // на текущем сайте.
         private static readonly Regex BareHostRegex =
             new(@"^[\w-]+(\.[\w-]+)*\.[a-z]{2,}(:\d+)?(/\S*)?$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
@@ -299,7 +315,7 @@ namespace ArtFinder
             if (text.Length == 0) return;
 
             string target;
-            if (text.Contains("://")) target = text;
+            if (text.Contains("://", StringComparison.Ordinal)) target = text;
             else if (!text.Contains(' ') && BareHostRegex.IsMatch(text)) target = "https://" + text;
             else
             {
@@ -374,20 +390,16 @@ namespace ArtFinder
             }
         }
 
-        // ── Общие помощники e621 (ручная загрузка и «Скачать всё») ──
         private HttpRequestMessage CreateE621Request(string url)
         {
             var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Add("User-Agent", $"ArtFinder/3.0 (by {(!string.IsNullOrEmpty(_e621Login) ? _e621Login : "Anonymous")} on e621)");
+            req.Headers.TryAddWithoutValidation("User-Agent",
+                $"ArtFinder/3.0 (by {(!string.IsNullOrEmpty(_e621Login) ? _e621Login : "Anonymous")} on e621)");
             if (!string.IsNullOrEmpty(_cachedBase64Auth))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Basic", _cachedBase64Auth);
             return req;
         }
 
-        // JSON с API e621. Если прямое соединение не устанавливается (SSL/сеть —
-        // типично при VPN/фильтрации провайдера), а встроенный браузер открыт
-        // на e621, JSON берётся его сетевым стеком.
-        // Возвращает (HTTP-статус или текст ошибки, тело или null при ошибке).
         private async Task<(string Status, string? Json)> FetchE621JsonAsync(
             string url, CancellationToken token, Action? onFallback = null)
         {
@@ -400,7 +412,7 @@ namespace ArtFinder
             catch (HttpRequestException) when (!token.IsCancellationRequested && CanFetchViaWebView(url))
             {
                 onFallback?.Invoke();
-                var (status, _, body) = await WebViewFetchAsync(url);
+                var (status, _, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: false)).Task.Unwrap();
                 token.ThrowIfCancellationRequested();
                 return status == 200 ? ("200", Encoding.UTF8.GetString(body)) : (status.ToString(), null);
             }
@@ -410,7 +422,6 @@ namespace ArtFinder
             post.TryGetProperty("file", out var file) && file.TryGetProperty("url", out var u) &&
             u.ValueKind == JsonValueKind.String ? u.GetString() : null;
 
-        // Теги всех категорий без повторов, в формате _currentTags ("\n\n")
         private static string E621Tags(JsonElement post)
         {
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -426,13 +437,9 @@ namespace ArtFinder
             return sb.ToString();
         }
 
-        // Скачивает картинку и применяет результат (картинка + имя + теги)
-        // одним шагом — только если за время загрузки не начата новая.
         private async Task LoadAndShowArtAsync(int version, CancellationToken token,
                                                string imgUrl, string tags, string postId)
         {
-            // Видео (webm/mp4 и т.п.) BitmapImage не декодирует — раньше файл
-            // целиком качался в память и падал с невнятной ошибкой кодека.
             if (IsVideoUrl(imgUrl))
             {
                 ClearArt();
@@ -454,14 +461,6 @@ namespace ArtFinder
         // ════════════════════════════════════════════════
         //  ЗАГРУЗКА АРТА — rule34
         // ════════════════════════════════════════════════
-        // С 2025 года api.rule34.xxx требует авторизации (user_id + api_key)
-        // для ЛЮБОГО запроса — без ключей сервер отвечает HTTP 200 с телом
-        // "<error>Missing authentication...</error>" вместо JSON, из-за чего
-        // раньше показывалось ложное "пост не найден" даже при верных ключах.
-        // Сама же страница поста на обычном rule34.xxx открывается и содержит
-        // картинку и теги БЕЗ какой-либо авторизации — поэтому данные теперь
-        // читаются прямо из уже загруженной в WebView2 страницы (JS), а не
-        // через API.
         private async Task LoadRule34Async(string postId)
         {
             if (WebView.CoreWebView2 == null) return;
@@ -493,10 +492,6 @@ namespace ArtFinder
             }
         }
 
-        // Разбор страницы поста rule34 — функция принимает документ, поэтому
-        // работает и для открытой страницы, и для страницы, скачанной fetch'ем
-        // при «Скачать всё» (DOMParser). Ссылки разрешаются от base явно:
-        // у документа из DOMParser свой базовый адрес не совпадает со страницей поста.
         private const string Rule34ExtractFn = """
         function r34Extract(doc, base) {
             function abs(h) { try { return h ? new URL(h, base).href : ''; } catch (e) { return ''; } }
@@ -518,9 +513,6 @@ namespace ArtFinder
                 return '';
             }
             function pickTags() {
-                // Только textarea формы редактирования поста: первое
-                // input[name="tags"] на странице — это поле ПОИСКА, в нём
-                // лежит поисковый запрос, а не теги поста.
                 var el = doc.querySelector('textarea#tags, textarea[name="tags"]');
                 var v = el ? (el.value || el.textContent || '').trim() : '';
                 if (v) return v;
@@ -540,8 +532,6 @@ namespace ArtFinder
         }
         """;
 
-        // JS выполняется в контексте уже открытой страницы поста и возвращает
-        // { img, tags } — без сети и без ключей.
         private const string Rule34ExtractScript =
             "(function () {" + Rule34ExtractFn + " return r34Extract(document, location.href); })();";
 
@@ -549,10 +539,10 @@ namespace ArtFinder
             string.Join("\n\n", spaceSeparated.Split(' ', StringSplitOptions.RemoveEmptyEntries));
 
         // ════════════════════════════════════════════════
-        //  ЗАГРУЗКА ИЗОБРАЖЕНИЯ
+        //  ЗАГРУЗКА И ДЕКОДИРОВАНИЕ ИЗОБРАЖЕНИЙ
         // ════════════════════════════════════════════════
         private static string NormalizeUrl(string url) =>
-            url.StartsWith("//") ? "https:" + url : url;
+            url.StartsWith("//", StringComparison.Ordinal) ? "https:" + url : url;
 
         private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".webm", ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".swf", ".flv" };
@@ -561,13 +551,26 @@ namespace ArtFinder
             Uri.TryCreate(NormalizeUrl(url), UriKind.Absolute, out var u) &&
             VideoExtensions.Contains(Path.GetExtension(u.AbsolutePath));
 
-        // Файлы крупнее не скачиваем в память целиком
         private const long MaxImageBytes = 100L * 1024 * 1024;
 
         private async Task<(BitmapImage bitmap, byte[] bytes)> LoadImageAsync(string url, CancellationToken token)
         {
             byte[] bytes = await DownloadImageWithFallbackAsync(url, token);
-            return (DecodeImage(bytes), bytes);
+            // Декодируем тяжёлые PNG/JPEG в фоновом потоке, чтобы не блокировать UI-поток окна
+            var bitmap = await Task.Run(() => DecodeImage(bytes), token);
+            return (bitmap, bytes);
+        }
+
+        private static HttpRequestMessage CreateCdnImageRequest(string url)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get, url);
+            if (url.Contains("e621.net", StringComparison.OrdinalIgnoreCase))
+                req.Headers.Referrer = new Uri("https://e621.net/");
+            else if (url.Contains("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                     url.Contains("booru.org", StringComparison.OrdinalIgnoreCase))
+                req.Headers.Referrer = new Uri("https://rule34.xxx/");
+            req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+            return req;
         }
 
         private async Task<byte[]> DownloadImageWithFallbackAsync(string url, CancellationToken token)
@@ -575,12 +578,12 @@ namespace ArtFinder
             url = NormalizeUrl(url);
             try
             {
-                return await DownloadImageAsync(url, token);
+                return await DownloadImageBytesAsync(url, token);
             }
-            catch (HttpRequestException) when (!token.IsCancellationRequested && CanFetchViaWebView(url))
+            catch (HttpRequestException) when (!token.IsCancellationRequested)
             {
-                // Тот же запасной путь, что и для JSON e621: сетевой стек браузера
-                var (status, mediaType, body) = await WebViewFetchAsync(url);
+                if (!await CanFetchViaWebViewSafeAsync(url)) throw;
+                var (status, mediaType, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: true)).Task.Unwrap();
                 token.ThrowIfCancellationRequested();
                 if (status != 200) throw new HttpRequestException($"изображение: HTTP {status}");
                 CheckImageResponse(mediaType, body.Length);
@@ -588,32 +591,109 @@ namespace ArtFinder
             }
         }
 
-        private static async Task<byte[]> DownloadImageAsync(string url, CancellationToken token)
+        // Потоковое скачивание сразу во временный .part-файл на диск без аллокации byte[] в LOH
+        private async Task DownloadImageToFileWithFallbackAsync(string url, string dstPath, CancellationToken token)
         {
-            using var resp = await SendWithRetryAsync(() =>
+            url = NormalizeUrl(url);
+            try
             {
-                var req = new HttpRequestMessage(HttpMethod.Get, url);
-                if (url.Contains("e621.net"))
-                    req.Headers.Referrer = new Uri("https://e621.net/");
-                else if (url.Contains("rule34.xxx") || url.Contains("booru.org"))
-                    req.Headers.Referrer = new Uri("https://rule34.xxx/");
-                req.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
-                return req;
-            }, token);
-            resp.EnsureSuccessStatusCode();
-            CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, resp.Content.Headers.ContentLength);
+                using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url), token);
+                resp.EnsureSuccessStatusCode();
+                CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, resp.Content.Headers.ContentLength);
 
-            long len = resp.Content.Headers.ContentLength ?? 512 * 1024;
-            using var net = await resp.Content.ReadAsStreamAsync(token);
-            using var mem = new MemoryStream((int)Math.Min(len, 30 * 1024 * 1024));
-            await net.CopyToAsync(mem, token);
+                await using var net = await resp.Content.ReadAsStreamAsync(token);
+                await using var limited = new MaxLengthReadStream(net, MaxImageBytes);
+                await AtomicFile.WriteStreamAsync(dstPath, limited, overwrite: true, token);
+            }
+            catch (HttpRequestException) when (!token.IsCancellationRequested)
+            {
+                if (!await CanFetchViaWebViewSafeAsync(url)) throw;
+                var (status, mediaType, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: true)).Task.Unwrap();
+                token.ThrowIfCancellationRequested();
+                if (status != 200) throw new HttpRequestException($"изображение: HTTP {status}");
+                CheckImageResponse(mediaType, body.Length);
+                await AtomicFile.WriteBytesAsync(dstPath, body, overwrite: true);
+            }
+        }
+
+        private static async Task<byte[]> DownloadImageBytesAsync(string url, CancellationToken token)
+        {
+            using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url), token);
+            resp.EnsureSuccessStatusCode();
+            long? contentLen = resp.Content.Headers.ContentLength;
+            CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, contentLen);
+
+            await using var net = await resp.Content.ReadAsStreamAsync(token);
+            if (contentLen is > 0 and <= MaxImageBytes)
+            {
+                // Точный размер известен — читаем напрямую в один массив без второго копирования MemoryStream.ToArray()
+                byte[] buffer = new byte[(int)contentLen.Value];
+                int offset = 0;
+                while (offset < buffer.Length)
+                {
+                    int read = await net.ReadAsync(buffer.AsMemory(offset, buffer.Length - offset), token);
+                    if (read == 0) break;
+                    offset += read;
+                }
+                return offset == buffer.Length ? buffer : buffer[..offset];
+            }
+
+            await using var limited = new MaxLengthReadStream(net, MaxImageBytes);
+            using var mem = new MemoryStream(512 * 1024);
+            await limited.CopyToAsync(mem, token);
             return mem.ToArray();
+        }
+
+        // Защищает потоковое чтение chunked-ответов без Content-Length от превышения лимита в 100 МБ
+        private sealed class MaxLengthReadStream : Stream
+        {
+            private readonly Stream _inner;
+            private readonly long _maxBytes;
+            private long _totalRead;
+
+            public MaxLengthReadStream(Stream inner, long maxBytes)
+            {
+                _inner = inner;
+                _maxBytes = maxBytes;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => _totalRead; set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int n = _inner.Read(buffer, offset, count);
+                CheckCount(n);
+                return n;
+            }
+
+            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                int n = await _inner.ReadAsync(buffer, cancellationToken);
+                CheckCount(n);
+                return n;
+            }
+
+            private void CheckCount(int read)
+            {
+                _totalRead += read;
+                if (_totalRead > _maxBytes)
+                    throw new NotSupportedException($"файл слишком большой (более {_maxBytes / 1024 / 1024} МБ)");
+            }
         }
 
         private static void CheckImageResponse(string? mediaType, long? length)
         {
-            if (!string.IsNullOrEmpty(mediaType) && !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-                                                 && mediaType != "application/octet-stream")
+            if (!string.IsNullOrEmpty(mediaType) &&
+                !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
+                !mediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
                 throw new NotSupportedException($"сервер вернул {mediaType}, а не изображение");
             if (length > MaxImageBytes)
                 throw new NotSupportedException($"файл слишком большой ({length / 1024 / 1024} МБ)");
@@ -632,13 +712,35 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  СЕТЬ: повторы и запасной путь через WebView2
+        //  СЕТЬ: повторы (включая 429 / 5xx) и запасной путь через WebView2
         // ════════════════════════════════════════════════
-        // Обрыв TLS-рукопожатия ("The SSL connection could not be established")
-        // и сброс соединения при VPN/фильтрации провайдера часто разовые —
-        // запрос повторяется на новом соединении. HttpRequestMessage нельзя
-        // отправить дважды, поэтому он создаётся фабрикой на каждую попытку.
-        private const int MaxAttempts = 3;
+        private const int MaxAttempts = 4;
+
+        private static bool IsTransientStatus(HttpStatusCode code) =>
+            code is HttpStatusCode.TooManyRequests
+                or HttpStatusCode.RequestTimeout
+                or HttpStatusCode.InternalServerError
+                or HttpStatusCode.BadGateway
+                or HttpStatusCode.ServiceUnavailable
+                or HttpStatusCode.GatewayTimeout;
+
+        private static TimeSpan GetRetryDelay(HttpResponseMessage? resp, int attempt)
+        {
+            if (resp?.Headers.RetryAfter is { } ra)
+            {
+                if (ra.Delta is { } delta && delta > TimeSpan.Zero)
+                    return TimeSpan.FromMilliseconds(Math.Min(delta.TotalMilliseconds, 15_000));
+                if (ra.Date is { } date)
+                {
+                    var diff = date - DateTimeOffset.UtcNow;
+                    if (diff > TimeSpan.Zero)
+                        return TimeSpan.FromMilliseconds(Math.Min(diff.TotalMilliseconds, 15_000));
+                }
+            }
+            // Экспоненциальная пауза: 500 мс, 1200 мс, 2500 мс
+            int ms = attempt switch { 1 => 500, 2 => 1200, _ => 2500 };
+            return TimeSpan.FromMilliseconds(ms);
+        }
 
         private static async Task<HttpResponseMessage> SendWithRetryAsync(
             Func<HttpRequestMessage> makeRequest, CancellationToken token)
@@ -646,20 +748,37 @@ namespace ArtFinder
             for (int attempt = 1; ; attempt++)
             {
                 using var req = makeRequest();
+                HttpResponseMessage? resp = null;
                 try
                 {
-                    return await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+                    resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token);
+                    if (attempt < MaxAttempts && IsTransientStatus(resp.StatusCode) && !token.IsCancellationRequested)
+                    {
+                        var delay = GetRetryDelay(resp, attempt);
+                        resp.Dispose();
+                        await Task.Delay(delay, token);
+                        continue;
+                    }
+                    return resp;
                 }
                 catch (HttpRequestException) when (attempt < MaxAttempts && !token.IsCancellationRequested)
                 {
-                    await Task.Delay(400 * attempt, token);
+                    resp?.Dispose();
+                    await Task.Delay(GetRetryDelay(null, attempt), token);
+                }
+                catch
+                {
+                    resp?.Dispose();
+                    throw;
                 }
             }
         }
 
-        // Запасной путь возможен, только если встроенный браузер сейчас на
-        // e621.net: fetch выполняется в контексте страницы (для API это тот же
-        // origin, static1.e621.net отдаёт CORS для https://e621.net).
+        private Task<bool> CanFetchViaWebViewSafeAsync(string url) =>
+            Dispatcher.CheckAccess()
+                ? Task.FromResult(CanFetchViaWebView(url))
+                : Dispatcher.InvokeAsync(() => CanFetchViaWebView(url)).Task;
+
         private bool CanFetchViaWebView(string url) =>
             WebView.CoreWebView2 != null &&
             Uri.TryCreate(url, UriKind.Absolute, out var target) &&
@@ -668,26 +787,38 @@ namespace ArtFinder
             Uri.TryCreate(WebView.CoreWebView2.Source, UriKind.Absolute, out var page) &&
             page.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase);
 
-        // Загрузка через сетевой стек Chromium (тот же, что показывает сайт).
-        // Runtime.evaluate с awaitPromise дожидается результата fetch —
-        // ExecuteScriptAsync промисы не ждёт.
-        private async Task<(int status, string mediaType, byte[] body)> WebViewFetchAsync(string url)
+        // Проверяет заголовки и размер прямо в JS до вычитывания всего тела в память
+        private async Task<(int status, string mediaType, byte[] body)> WebViewFetchAsync(string url, bool checkImageHeaders)
         {
+            string guardJs = checkImageHeaders
+                ? $"const ct = (r.headers.get('content-type') || '').split(';')[0].trim();" +
+                  $"const cl = parseInt(r.headers.get('content-length') || '0', 10);" +
+                  $"if (r.ok && ct && !ct.toLowerCase().startsWith('image/') && ct.toLowerCase() !== 'application/octet-stream') " +
+                  $"  return {{ status: 415, type: ct, data: '' }};" +
+                  $"if (cl > {MaxImageBytes}) throw new Error('файл слишком большой');"
+                : "const ct = (r.headers.get('content-type') || '').split(';')[0].trim();";
+
             string script = "(async () => {" +
                 $"const r = await fetch({JsonSerializer.Serialize(url)});" +
-                "const b = new Uint8Array(await r.arrayBuffer()); let s = '';" +
-                "for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));" +
-                "return { status: r.status, type: r.headers.get('content-type') || '', data: btoa(s) };" +
+                guardJs +
+                "if (!r.ok) return { status: r.status, type: ct, data: '' };" +
+                "const b = new Uint8Array(await r.arrayBuffer());" +
+                $"if (b.length > {MaxImageBytes}) throw new Error('файл слишком большой');" +
+                "let chunks = [];" +
+                "for (let i = 0; i < b.length; i += 0x8000) chunks.push(String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)));" +
+                "return { status: r.status, type: ct, data: btoa(chunks.join('')) };" +
                 "})()";
+
             var value = await EvaluateInPageAsync(script);
-            string mediaType = (value.GetProperty("type").GetString() ?? "").Split(';')[0].Trim();
-            return (value.GetProperty("status").GetInt32(), mediaType,
-                    Convert.FromBase64String(value.GetProperty("data").GetString() ?? ""));
+            int status = value.GetProperty("status").GetInt32();
+            string mediaType = value.GetProperty("type").GetString() ?? "";
+            string b64 = value.GetProperty("data").GetString() ?? "";
+            if (status == 415)
+                throw new NotSupportedException($"сервер вернул {mediaType}, а не изображение");
+
+            return (status, mediaType, b64.Length > 0 ? Convert.FromBase64String(b64) : Array.Empty<byte>());
         }
 
-        // Выполняет JS в контексте открытой страницы и дожидается промиса.
-        // Если страница как раз сменилась, контекст выполнения мог пропасть —
-        // одна повторная попытка.
         private async Task<JsonElement> EvaluateInPageAsync(string expression)
         {
             if (WebView.CoreWebView2 == null) throw new HttpRequestException("браузер ещё не готов");
@@ -708,7 +839,6 @@ namespace ArtFinder
             }
         }
 
-        // Для строки статуса: вместо "see inner exception" — настоящая причина
         private static string DescribeError(Exception ex)
         {
             var msgs = new List<string>();
@@ -724,7 +854,6 @@ namespace ArtFinder
         private void ShowArt(BitmapImage bitmap, string postId)
         {
             ArtImage.Source = bitmap;
-            ArtImage.UpdateLayout();
 
             TxtCropHint.Visibility = Visibility.Collapsed;
             CropRect.Visibility = Visibility.Visible;
@@ -736,7 +865,6 @@ namespace ArtFinder
 
             bool clamped = SetupCropAfterLoad();
 
-            // Строка "<id> загружен" ждёт Art Saver — дополнения только после неё
             string msg = $"✅ {postId} загружен";
             if (AlreadySaved(_currentImageFileName, _currentOriginalExt)) msg += "  · уже есть в папке сохранения";
             if (clamped) msg += "  · арт меньше зафиксированной рамки, рамка уменьшена";
@@ -757,6 +885,9 @@ namespace ArtFinder
             _currentOriginalExt = "";
             _currentImageFileName = "";
             _currentTags = "";
+            _partitionedSourceTags = null;
+            _cachedAllowedTags.Clear();
+            _cachedRemovedTags.Clear();
             CropRect.Visibility = Visibility.Collapsed;
             ResizeHandle.Visibility = Visibility.Collapsed;
             TxtCropHint.Visibility = Visibility.Visible;
@@ -769,11 +900,10 @@ namespace ArtFinder
             HideOverlays();
         }
 
-        // Кнопки и поля, которые имеют смысл только при загруженном арте
         private void SetArtControlsEnabled(bool on)
         {
-            BtnSaveCrop.IsEnabled = on;
-            BtnSaveOriginal.IsEnabled = on;
+            BtnSaveCrop.IsEnabled = on && !_isSavingArt;
+            BtnSaveOriginal.IsEnabled = on && !_isSavingArt;
             TxtCropW.IsEnabled = on;
             TxtCropH.IsEnabled = on;
         }
@@ -790,8 +920,6 @@ namespace ArtFinder
             catch { return false; }
         }
 
-        // Превью тегов показывает ровно то, что попадёт в .txt (главный тег,
-        // фильтр Civitai, без повторов), а исключённые теги — отдельно.
         private void UpdateTagsPreview()
         {
             if (string.IsNullOrEmpty(_currentTags))
@@ -802,33 +930,35 @@ namespace ArtFinder
                 return;
             }
 
-            var all = _currentTags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
-            var removed = all.Where(TagFilter.IsBlocked).ToList();
-            string caption = Caption.Build(_mainTag, all.Where(t => !TagFilter.IsBlocked(t)));
+            // Пересчитываем фильтрацию тегов поста только когда сменился сам пост, а не на каждую букву в поле главного тега
+            if (!string.Equals(_partitionedSourceTags, _currentTags, StringComparison.Ordinal))
+            {
+                (_cachedAllowedTags, _cachedRemovedTags) = TagFilter.Partition(_currentTags);
+                _partitionedSourceTags = _currentTags;
+            }
+
+            string caption = Caption.Build(_mainTag, _cachedAllowedTags);
             int count = caption.Length == 0 ? 0 : caption.Split(", ").Length;
 
             TxtTagsPreview.Text = caption.Length > 0 ? caption : "(нет тегов)";
             TagsExpander.Header = $"Теги текущего арта ({count})";
-            if (removed.Count > 0)
+            if (_cachedRemovedTags.Count > 0)
             {
-                TxtTagsRemoved.Text = $"Исключены фильтром Civitai ({removed.Count}): " + string.Join(", ", removed);
+                TxtTagsRemoved.Text = $"Исключены фильтром Civitai ({_cachedRemovedTags.Count}): " +
+                                      string.Join(", ", _cachedRemovedTags);
                 TxtTagsRemoved.Visibility = Visibility.Visible;
             }
-            else TxtTagsRemoved.Visibility = Visibility.Collapsed;
+            else
+            {
+                TxtTagsRemoved.Visibility = Visibility.Collapsed;
+            }
         }
 
         // ════════════════════════════════════════════════
         //  КРОП
         // ════════════════════════════════════════════════
-        // Рамка хранится в ПИКСЕЛЯХ исходной картинки (_cropPx), а экранная
-        // рамка лишь её проекция. Поэтому изменение размеров панели (окно,
-        // GridSplitter, полоса прокрутки) не сдвигает выделение, а сохраняемый
-        // кроп всегда совпадает с показанным и имеет указанный размер в px.
         private Rect _cropPx;
 
-        // Минимальный размер рамки при работе мышью: ~24 точки на экране, чтобы
-        // её можно было ухватить, но не больше 64 px арта — иначе на крупных артах
-        // (масштаб 0.1) рамку нельзя было сделать меньше нескольких сотен px.
         private const double MinCropScreen = 24;
         private const double MinCropPx = 8;
         private const double MaxMinCropPx = 64;
@@ -836,12 +966,13 @@ namespace ArtFinder
         private static double MinCropSize(double k) =>
             Math.Max(MinCropPx, Math.Min(Math.Ceiling(MinCropScreen / k), MaxMinCropPx));
 
-        // Картинка вписывается в поле целиком, в том числе с увеличением:
-        // так мелкие арты и арты с DPI ≠ 96 в метаданных не выглядят крошечными.
         private Rect GetImageRect()
         {
-            if (ArtImage.Source == null || WorkArea.ActualWidth == 0) return new Rect();
-            var src = ArtImage.Source;
+            if (ArtImage.Source is not BitmapSource src || WorkArea.ActualWidth == 0 || WorkArea.ActualHeight == 0)
+                return new Rect();
+            if (src.PixelWidth == 0 || src.PixelHeight == 0)
+                return new Rect();
+
             double ratio = Math.Min(WorkArea.ActualWidth / src.Width,
                                     WorkArea.ActualHeight / src.Height);
             double w = src.Width * ratio;
@@ -853,7 +984,6 @@ namespace ArtFinder
         private Size SourcePixels() =>
             ArtImage.Source is BitmapSource b ? new Size(b.PixelWidth, b.PixelHeight) : new Size();
 
-        // экранных единиц на один пиксель картинки
         private double ViewScale(Rect img)
         {
             var px = SourcePixels();
@@ -863,7 +993,6 @@ namespace ArtFinder
         private Rect CropViewRect(Rect img, double k) =>
             new(img.X + _cropPx.X * k, img.Y + _cropPx.Y * k, _cropPx.Width * k, _cropPx.Height * k);
 
-        // Возвращает true, если зафиксированный размер пришлось уменьшить под арт
         private bool SetupCropAfterLoad()
         {
             var px = SourcePixels();
@@ -871,7 +1000,7 @@ namespace ArtFinder
 
             double w, h;
             if (_lockCropSize) { w = _lockedW; h = _lockedH; }
-            else w = h = Math.Max(1, Math.Round(Math.Min(px.Width, px.Height) / 2)); // квадрат в половину арта
+            else w = h = Math.Max(1, Math.Round(Math.Min(px.Width, px.Height) / 2));
             bool clamped = w > px.Width || h > px.Height;
             w = Math.Min(w, px.Width);
             h = Math.Min(h, px.Height);
@@ -880,8 +1009,6 @@ namespace ArtFinder
             return clamped;
         }
 
-        // Поле кропа не сжимается меньше 140 точек: если окну не хватает высоты,
-        // прокручивается блок управления, а не обрезается его низ.
         private void RightPanel_SizeChanged(object s, SizeChangedEventArgs e)
         {
             double header = RightPanel.RowDefinitions[0].ActualHeight;
@@ -894,7 +1021,6 @@ namespace ArtFinder
             if (ArtImage.Source != null) ApplyCropToView();
         }
 
-        // Проецирует _cropPx на экран: рамка, ручка, затемнение, поля размера
         private void ApplyCropToView()
         {
             Rect img = GetImageRect();
@@ -911,7 +1037,6 @@ namespace ArtFinder
             ShowCropSizeFields(force: false);
         }
 
-        // Поле, в котором пользователь сейчас печатает, не перезаписывается
         private void ShowCropSizeFields(bool force)
         {
             if (ArtImage.Source == null) { TxtCropW.Text = TxtCropH.Text = ""; return; }
@@ -919,7 +1044,6 @@ namespace ArtFinder
             if (force || !TxtCropH.IsKeyboardFocused) TxtCropH.Text = _cropPx.Height.ToString("F0");
         }
 
-        // Перемещает рамку (координаты в px арта), не выпуская за края
         private void MoveCropTo(double x, double y)
         {
             var px = SourcePixels();
@@ -929,7 +1053,6 @@ namespace ArtFinder
             ApplyCropToView();
         }
 
-        // Задаёт размер рамки (в px арта), сохраняя её центр
         private void SetCropSize(double w, double h)
         {
             var px = SourcePixels();
@@ -952,8 +1075,6 @@ namespace ArtFinder
             Canvas.SetTop(ResizeHandle, t + h - 7);
         }
 
-        // При зафиксированном размере ручка скрыта: раньше она показывала
-        // курсор ресайза, но ничего не делала.
         private void UpdateResizeHandleVisibility() =>
             ResizeHandle.Visibility = ArtImage.Source != null && !_lockCropSize
                 ? Visibility.Visible : Visibility.Collapsed;
@@ -989,9 +1110,6 @@ namespace ArtFinder
         }
 
         // ── Мышь ──
-        // Флаги перетаскивания сбрасываются и при потере захвата мыши
-        // (Alt+Tab, отпускание кнопки за пределами окна) — иначе рамка
-        // продолжала ездить за курсором без нажатой кнопки.
         private void EndCropDrag()
         {
             _isDragging = false;
@@ -1011,10 +1129,9 @@ namespace ArtFinder
             Point p = e.GetPosition(CropCanvas);
             Rect view = CropViewRect(img, k);
             Rect grab = view;
-            grab.Inflate(6, 6); // маленькую рамку можно ухватить с запасом
+            grab.Inflate(6, 6);
             if (!grab.Contains(p))
             {
-                // Клик мимо рамки переносит её центром в точку клика
                 MoveCropTo((p.X - img.X) / k - _cropPx.Width / 2,
                            (p.Y - img.Y) / k - _cropPx.Height / 2);
                 view = CropViewRect(img, k);
@@ -1038,7 +1155,6 @@ namespace ArtFinder
         }
 
         private void CropCanvas_MouseUp(object s, MouseButtonEventArgs e) => EndCropDrag();
-
         private void CropCanvas_LostMouseCapture(object s, MouseEventArgs e) => _isDragging = false;
 
         private void ResizeHandle_MouseDown(object s, MouseButtonEventArgs e)
@@ -1075,7 +1191,6 @@ namespace ArtFinder
 
         private void ResizeHandle_LostMouseCapture(object s, MouseEventArgs e) => _isResizing = false;
 
-        // Колесо мыши — размер рамки (±10 %, пропорции сохраняются)
         private void WorkArea_MouseWheel(object s, MouseWheelEventArgs e)
         {
             if (ArtImage.Source == null || _lockCropSize || _isDragging || _isResizing) return;
@@ -1087,12 +1202,11 @@ namespace ArtFinder
             double f = e.Delta > 0 ? 1.1 : 1 / 1.1;
             double min = Math.Min(MinCropSize(k), Math.Min(px.Width, px.Height));
             double w = _cropPx.Width * f, h = _cropPx.Height * f;
-            double grow = Math.Max(1, Math.Max(min / w, min / h));        // не мельче минимума
-            double fit = Math.Min(1, Math.Min(px.Width / (w * grow), px.Height / (h * grow))); // не больше арта
+            double grow = Math.Max(1, Math.Max(min / w, min / h));
+            double fit = Math.Min(1, Math.Min(px.Width / (w * grow), px.Height / (h * grow)));
             SetCropSize(w * grow * fit, h * grow * fit);
         }
 
-        // ── Клавиатура (поле кропа в фокусе после клика по нему) ──
         private void WorkArea_PreviewKeyDown(object s, KeyEventArgs e)
         {
             if (ArtImage.Source == null) return;
@@ -1111,7 +1225,6 @@ namespace ArtFinder
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
             {
                 if (_lockCropSize) return;
-                // Размер меняется от правого нижнего угла, как ручкой
                 var px = SourcePixels();
                 _cropPx.Width = Math.Clamp(_cropPx.Width + dx * step, 1, px.Width - _cropPx.X);
                 _cropPx.Height = Math.Clamp(_cropPx.Height + dy * step, 1, px.Height - _cropPx.Y);
@@ -1142,7 +1255,6 @@ namespace ArtFinder
                 w > 0 && h > 0 && (w != (int)_cropPx.Width || h != (int)_cropPx.Height))
             {
                 SetCropSize(w, h);
-                // При зафиксированном размере введённое значение становится новым фиксированным
                 if (_lockCropSize)
                 {
                     _lockedW = _cropPx.Width;
@@ -1155,7 +1267,7 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  КНОПКИ ПРАВОЙ ПАНЕЛИ
+        //  КНОПКИ ПРАВОЙ ПАНЕЛИ И ХОТКЕИ
         // ════════════════════════════════════════════════
         private void BtnLockSize_Click(object s, RoutedEventArgs e)
         {
@@ -1169,10 +1281,6 @@ namespace ArtFinder
             SaveSettings();
         }
 
-        // Приводит текст/стиль кнопки в соответствие с текущим _lockCropSize —
-        // вызывается и при клике, и при старте приложения (после LoadSettings),
-        // иначе после перезапуска с ранее включённой фиксацией кнопка визуально
-        // показывала бы "выключено", хотя размер рамки уже зафиксирован.
         private void SyncLockSizeButton()
         {
             if (_lockCropSize)
@@ -1207,27 +1315,49 @@ namespace ArtFinder
             catch (Exception ex) { SetStatus($"⚠ Не удалось открыть папку: {ex.Message}", error: true); }
         }
 
-        // ── Горячие клавиши ──
-        // Нажатия внутри WebView2 тоже приходят сюда (WPF-обёртка пересылает
-        // сочетания с Ctrl), поэтому Ctrl+S не открывает «Сохранить страницу».
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
-        // Keyboard.Modifiers не видит Ctrl/Shift, нажатые, пока фокус был внутри
-        // WebView2 (другое окно/процесс), поэтому дополнительно читается
-        // физическое состояние клавиш.
         private static bool IsDown(ModifierKeys mod, int vk) =>
             Keyboard.Modifiers.HasFlag(mod) || (GetAsyncKeyState(vk) & 0x8000) != 0;
         private const int VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12;
 
         private void Window_PreviewKeyDown(object s, KeyEventArgs e)
         {
-            if (!IsDown(ModifierKeys.Control, VK_CONTROL) || IsDown(ModifierKeys.Alt, VK_MENU)) return;
+            bool ctrl = IsDown(ModifierKeys.Control, VK_CONTROL);
+            bool alt = IsDown(ModifierKeys.Alt, VK_MENU);
+
+            if (e.Key == Key.F5 && !ctrl && !alt)
+            {
+                WebView.Reload();
+                e.Handled = true;
+                return;
+            }
+
+            if (alt && !ctrl)
+            {
+                Key sysKey = e.Key == Key.System ? e.SystemKey : e.Key;
+                if (sysKey == Key.Left && WebView.CanGoBack)
+                {
+                    WebView.GoBack();
+                    e.Handled = true;
+                    return;
+                }
+                if (sysKey == Key.Right && WebView.CanGoForward)
+                {
+                    WebView.GoForward();
+                    e.Handled = true;
+                    return;
+                }
+            }
+
+            if (!ctrl || alt) return;
             switch (e.Key)
             {
                 case Key.S:
                     bool original = IsDown(ModifierKeys.Shift, VK_SHIFT);
-                    if ((original ? BtnSaveOriginal : BtnSaveCrop).IsEnabled) SaveArt(crop: !original);
+                    if (!_isSavingArt && (original ? BtnSaveOriginal : BtnSaveCrop).IsEnabled)
+                        SaveArt(crop: !original);
                     e.Handled = true;
                     break;
                 case Key.L:
@@ -1251,9 +1381,7 @@ namespace ArtFinder
 
         private void BtnApiSettings_Click(object s, RoutedEventArgs e)
         {
-            var dlg = new ApiSettingsWindow(
-                _e621Login, _e621ApiKey)
-            { Owner = this };
+            var dlg = new ApiSettingsWindow(_e621Login, _e621ApiKey) { Owner = this };
 
             if (dlg.ShowDialog() == true)
             {
@@ -1261,7 +1389,7 @@ namespace ArtFinder
                 _e621ApiKey = dlg.E621ApiKey;
                 SaveSettings();
                 UpdateHttpAuth();
-                WebView.Reload();
+                if (_currentSite == "e621") WebView.Reload();
             }
         }
 
@@ -1269,39 +1397,40 @@ namespace ArtFinder
         private void BtnSaveOriginal_Click(object s, RoutedEventArgs e) => SaveArt(crop: false);
 
         // ════════════════════════════════════════════════
-        //  СОХРАНЕНИЕ
+        //  СОХРАНЕНИЕ (АТОМАРНОЕ И БЕЗ ГОНОК)
         // ════════════════════════════════════════════════
         private async void SaveArt(bool crop)
         {
-            if (ArtImage.Source == null)
+            if (_isSavingArt) return;
+            if (ArtImage.Source is not BitmapSource src)
             { SetStatus("⚠ Арт не загружен.", error: true); return; }
             if (string.IsNullOrEmpty(_savePath))
             { SetStatus("⚠ Выберите папку.", error: true); return; }
             if (string.IsNullOrEmpty(_currentImageFileName))
             { SetStatus("⚠ Имя файла неизвестно.", error: true); return; }
 
-            // Снимок состояния до await: пока PNG кодируется, пользователь
-            // может перейти к другому посту, и поля поменяются.
-            // Кроп и оригинал — разные файлы, чтобы не перезаписывать друг друга;
-            // у каждого свой .txt с тем же базовым именем.
             string baseName = crop ? _currentImageFileName + "_crop" : _currentImageFileName;
+            string saveDir = _savePath;
+            string mainTag = _mainTag;
             string tags = _currentTags;
             byte[] originalBytes = _currentOriginalBytes;
             string originalExt = _currentOriginalExt;
 
+            _isSavingArt = true;
+            BtnSaveCrop.IsEnabled = false;
+            BtnSaveOriginal.IsEnabled = false;
+
             try
             {
-                if (ArtImage.Source is not BitmapSource src) return;
-                Directory.CreateDirectory(_savePath);
+                Directory.CreateDirectory(saveDir);
 
                 string imgPath;
                 bool overwritten;
                 if (!crop && originalBytes.Length > 0 && originalExt.Length > 0)
                 {
-                    // Оригинал — байт в байт, как отдал сервер (без перекодирования в PNG)
-                    imgPath = Path.Combine(_savePath, baseName + originalExt);
+                    imgPath = Path.Combine(saveDir, baseName + originalExt);
                     overwritten = File.Exists(imgPath);
-                    await File.WriteAllBytesAsync(imgPath, originalBytes);
+                    await AtomicFile.WriteBytesAsync(imgPath, originalBytes, overwrite: true);
                 }
                 else
                 {
@@ -1314,48 +1443,53 @@ namespace ArtFinder
                         int h = Math.Clamp((int)_cropPx.Height, 1, src.PixelHeight - y);
                         imgToSave = new CroppedBitmap(src, new Int32Rect(x, y, w, h));
                     }
-                    // Кодирование идёт в Task.Run: незамороженный CroppedBitmap
-                    // принадлежит UI-потоку и там падал с InvalidOperationException.
                     if (imgToSave.CanFreeze) imgToSave.Freeze();
 
-                    imgPath = Path.Combine(_savePath, baseName + ".png");
+                    imgPath = Path.Combine(saveDir, baseName + ".png");
                     overwritten = File.Exists(imgPath);
                     await Task.Run(() =>
                     {
-                        using var fs = File.Create(imgPath);
-                        var enc = new PngBitmapEncoder();
-                        enc.Frames.Add(BitmapFrame.Create(imgToSave));
-                        enc.Save(fs);
+                        AtomicFile.Write(imgPath, fs =>
+                        {
+                            var enc = new PngBitmapEncoder();
+                            enc.Frames.Add(BitmapFrame.Create(imgToSave));
+                            enc.Save(fs);
+                        }, overwrite: true);
                     });
                 }
 
-                int removed = await WriteCaptionAsync(Path.Combine(_savePath, baseName + ".txt"), tags);
+                int removed = await WriteCaptionAsync(Path.Combine(saveDir, baseName + ".txt"), tags, mainTag);
 
-                // Art Saver ищет в статусе "ОРИГИНАЛ СОХРАНЁН" — пояснения только в скобках после
                 var notes = new List<string>();
                 if (overwritten) notes.Add("файл перезаписан");
                 if (removed > 0) notes.Add($"исключено запрещённых тегов: {removed}");
-                string saved = crop ? "✔ КРОП СОХРАНЁН" : "✔ ОРИГИНАЛ СОХРАНЁН";
+                string saved = crop ? "✔ Кроп сохранён" : "✔ Оригинал сохранён";
                 SetStatus(notes.Count > 0 ? $"{saved} ({string.Join("; ", notes)})" : saved);
                 ClearStatusLater(notes.Count > 0 ? 4000 : 2500);
             }
-            catch (Exception ex) { SetStatus($"❌ {ex.Message}", error: true); }
+            catch (Exception ex)
+            {
+                SetStatus($"❌ {ex.Message}", error: true);
+            }
+            finally
+            {
+                _isSavingArt = false;
+                bool hasArt = ArtImage.Source != null;
+                BtnSaveCrop.IsEnabled = hasArt;
+                BtnSaveOriginal.IsEnabled = hasArt;
+            }
         }
 
-        // В .txt попадают только теги, разрешённые Civitai, в формате, который
-        // Civitai сам разбивает на теги (см. Caption). Возвращает число исключённых.
-        private async Task<int> WriteCaptionAsync(string path, string tags)
+        private static async Task<int> WriteCaptionAsync(string path, string tags, string mainTag)
         {
-            var (allowedTags, removed) = TagFilter.Filter(tags);
-            string caption = Caption.Build(_mainTag,
-                allowedTags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries));
-            // UTF-8 без BOM: BOM стал бы частью первого тега
-            await File.WriteAllTextAsync(path, caption, new UTF8Encoding(false));
-            return removed;
+            var (allowed, removed) = TagFilter.Partition(tags);
+            string caption = Caption.Build(mainTag, allowed);
+            await AtomicFile.WriteTextAsync(path, caption, TextCodec.Utf8NoBom, overwrite: true);
+            return removed.Count;
         }
 
         // ════════════════════════════════════════════════
-        //  АВТОРИЗАЦИЯ
+        //  АВТОРИЗАЦИЯ И DPAPI-ШИФРОВАНИЕ КЛЮЧА
         // ════════════════════════════════════════════════
         private void UpdateHttpAuth()
         {
@@ -1370,8 +1504,38 @@ namespace ArtFinder
             }
         }
 
+        private static string ProtectSecret(string plain)
+        {
+            if (string.IsNullOrEmpty(plain)) return "";
+            try
+            {
+                byte[] encrypted = ProtectedData.Protect(
+                    Encoding.UTF8.GetBytes(plain), null, DataProtectionScope.CurrentUser);
+                return Convert.ToBase64String(encrypted);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string UnprotectSecret(string encryptedBase64)
+        {
+            if (string.IsNullOrEmpty(encryptedBase64)) return "";
+            try
+            {
+                byte[] plain = ProtectedData.Unprotect(
+                    Convert.FromBase64String(encryptedBase64), null, DataProtectionScope.CurrentUser);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         // ════════════════════════════════════════════════
-        //  ВСПОМОГАТЕЛЬНЫЕ
+        //  ВСПОМОГАТЕЛЬНЫЕ И НАСТРОЙКИ
         // ════════════════════════════════════════════════
         private void UpdateSavePathLabel()
         {
@@ -1379,21 +1543,17 @@ namespace ArtFinder
             TxtSavePath.Text = has ? _savePath : "(папка не выбрана)";
             TxtSavePath.ToolTip = has ? "Открыть папку в проводнике" : null;
             TxtSavePath.Cursor = has ? Cursors.Hand : null;
-            // Папка датасета «Зеркала» — всегда папка сохранения
             TxtMirrorFolder.Text = has ? _savePath : "";
         }
 
-        // Номер текущего сообщения: отложенная очистка стирает только «своё»
-        // сообщение, а не то, что появилось позже (например, ошибку загрузки).
         private int _statusVersion;
 
         private void SetStatus(string msg, bool error = false)
         {
             _statusVersion++;
             TxtStatus.Foreground = (Brush)FindResource(
-                error ? "StatusError" : msg.StartsWith("⏳") ? "TextMuted" : "StatusOk");
+                error ? "StatusError" : msg.StartsWith("⏳", StringComparison.Ordinal) ? "TextMuted" : "StatusOk");
             TxtStatus.Text = msg;
-            // Длинное сообщение обрезается многоточием — целиком видно в подсказке
             TxtStatus.ToolTip = string.IsNullOrEmpty(msg) ? null : msg;
         }
 
@@ -1406,21 +1566,15 @@ namespace ArtFinder
             TxtStatus.ToolTip = null;
         }
 
-        // ════════════════════════════════════════════════
-        //  НАСТРОЙКИ
-        // ════════════════════════════════════════════════
         private string SettingsPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "ArtFinder", "settings.json");
 
         private void SaveSettings()
         {
-            // Вызывается из обработчиков UI: необработанное исключение (файл
-            // занят антивирусом/синхронизацией, нет прав) роняло бы приложение.
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-                File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new
+                string json = JsonSerializer.Serialize(new
                 {
                     savePath = _savePath,
                     mainTag = _mainTag,
@@ -1428,10 +1582,12 @@ namespace ArtFinder
                     lockedW = _lockedW,
                     lockedH = _lockedH,
                     e621Login = _e621Login,
-                    e621ApiKey = _e621ApiKey,
+                    e621ApiKeyProtected = ProtectSecret(_e621ApiKey),
                     window = CaptureWindowPlacement(),
                     tools = CaptureToolSettings()
-                }, new JsonSerializerOptions { WriteIndented = true }));
+                }, new JsonSerializerOptions { WriteIndented = true });
+
+                AtomicFile.WriteBytes(SettingsPath, TextCodec.Utf8NoBom.GetBytes(json), overwrite: true);
             }
             catch (Exception ex)
             {
@@ -1447,14 +1603,25 @@ namespace ArtFinder
                 using var doc = JsonDocument.Parse(File.ReadAllText(SettingsPath));
                 var r = doc.RootElement;
                 string G(string k, string def = "") =>
-                    r.TryGetProperty(k, out var v) ? (v.GetString() ?? def) : def;
+                    r.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? (v.GetString() ?? def) : def;
+
                 _savePath = G("savePath");
                 _mainTag = G("mainTag");
-                _lockCropSize = r.TryGetProperty("lockCropSize", out var v3) && v3.GetBoolean();
-                _lockedW = r.TryGetProperty("lockedW", out var v4) ? v4.GetDouble() : 300;
-                _lockedH = r.TryGetProperty("lockedH", out var v5) ? v5.GetDouble() : 300;
+                _lockCropSize = r.TryGetProperty("lockCropSize", out var v3) && v3.ValueKind == JsonValueKind.True;
+                _lockedW = r.TryGetProperty("lockedW", out var v4) && v4.TryGetDouble(out var lw) && lw > 0 ? lw : DefaultLockedSize;
+                _lockedH = r.TryGetProperty("lockedH", out var v5) && v5.TryGetDouble(out var lh) && lh > 0 ? lh : DefaultLockedSize;
                 _e621Login = G("e621Login");
-                _e621ApiKey = G("e621ApiKey");
+
+                string protectedKey = G("e621ApiKeyProtected");
+                if (!string.IsNullOrEmpty(protectedKey))
+                {
+                    _e621ApiKey = UnprotectSecret(protectedKey);
+                }
+                else
+                {
+                    // Прозрачная миграция открытого ключа из старого формата settings.json
+                    _e621ApiKey = G("e621ApiKey");
+                }
                 UpdateHttpAuth();
 
                 if (r.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Object)
@@ -1505,8 +1672,6 @@ namespace ArtFinder
                 ColRight.Width = new GridLength(1 - p.Split, GridUnitType.Star);
             }
 
-            // Окно восстанавливается, только если оно хотя бы частично видно
-            // на текущих мониторах (монитор могли отключить).
             if (double.IsNaN(p.Width) || double.IsNaN(p.Height) || double.IsNaN(p.Left) || double.IsNaN(p.Top)) return;
             var screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
                                   SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
