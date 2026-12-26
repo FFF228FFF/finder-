@@ -26,8 +26,8 @@ namespace ArtFinder
     public partial class MainWindow : Window
     {
         private const double DefaultLockedSize = 512;
-        private const string BrowserUserAgent =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        private const string FallbackBrowserUserAgent =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
         // ──────── Состояние ────────
         private string _currentSite = "e621";
@@ -36,10 +36,16 @@ namespace ArtFinder
         private bool _lockCropSize = false;
         private double _lockedW = DefaultLockedSize, _lockedH = DefaultLockedSize; // в пикселях картинки
 
-        // Учётные данные
+        // Учётные данные API (e621.net + api.rule34.xxx)
         private string _e621Login = "";
         private string _e621ApiKey = "";
         private string _cachedBase64Auth = "";
+
+        private string _r34UserId = "";
+        private string _r34ApiKey = "";
+
+        // Реальный User-Agent запущенного движка WebView2 (чтобы cookies cf_clearance совпадали с UA)
+        private volatile string _webViewUserAgent = FallbackBrowserUserAgent;
 
         // Блокировщик рекламы (списки uBlock Origin + хардкод известных сетей)
         private readonly AdBlocker _adBlocker = new();
@@ -47,7 +53,6 @@ namespace ArtFinder
 
         private string _currentImageFileName = "";
         private string _currentTags = "";
-        // Кеш отфильтрованных тегов текущего поста, чтобы ввод главного тега не гонял TagFilter заново
         private string? _partitionedSourceTags;
         private List<string> _cachedAllowedTags = new();
         private List<string> _cachedRemovedTags = new();
@@ -69,12 +74,13 @@ namespace ArtFinder
         private static readonly Regex E621PostRegex = new(@"e621\.net/posts/(\d+)", RegexOptions.Compiled);
         private static readonly Regex Rule34IdRegex = new(@"[?&]id=(\d+)", RegexOptions.Compiled);
 
-        // HttpClient — один на всё приложение, пул рассчитан на параллельную закачку с CDN
+        // HttpClient — один на всё приложение, без глобального CookieContainer (куки передаются явно на запрос)
         private static readonly HttpClient _http;
         static MainWindow()
         {
             _http = new HttpClient(new SocketsHttpHandler
             {
+                UseCookies = false,
                 PooledConnectionLifetime = TimeSpan.FromMinutes(2),
                 PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
                 MaxConnectionsPerServer = 8,
@@ -99,7 +105,6 @@ namespace ArtFinder
             _saveSettingsTimer.Tick += (s, e) => { _saveSettingsTimer.Stop(); SaveSettings(); };
             Closing += OnWindowClosing;
 
-            // Прогрев списков запрещённых тегов в фоне заранее
             _ = Task.Run(TagFilter.Warmup);
 
             InitWebView();
@@ -118,7 +123,6 @@ namespace ArtFinder
                 return;
             }
 
-            // Дожидаемся завершения текущей атомарной записи фоновой задачи перед выходом
             e.Cancel = true;
             _jobCts?.Cancel();
             SetStatus("⏳ Завершение фоновой записи…");
@@ -143,6 +147,10 @@ namespace ArtFinder
 
                 _webViewEnv = await CoreWebView2Environment.CreateAsync();
                 await WebView.EnsureCoreWebView2Async(_webViewEnv);
+
+                string actualUa = WebView.CoreWebView2.Settings.UserAgent;
+                if (!string.IsNullOrWhiteSpace(actualUa))
+                    _webViewUserAgent = actualUa;
 
                 WebView.CoreWebView2.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Dark;
 
@@ -182,6 +190,30 @@ namespace ArtFinder
             }
         }
 
+        private static bool IsProtectedSiteResource(Uri uri)
+        {
+            string host = uri.Host;
+            // Рекламный поддомен e621 должен блокироваться AdBlocker'ом
+            if (host.Equals("rv.e621.net", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("static1.e621.net", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (host.Equals("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("api.rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("wimg.rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("api-cdn.rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                host.Equals("img.rule34.xxx", StringComparison.OrdinalIgnoreCase))
+            {
+                // На самом rule34.xxx рекламный скрипт /iads.js не защищаем
+                return !uri.AbsolutePath.Contains("iads.js", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
         private void OnWebResourceRequested(object? s, CoreWebView2WebResourceRequestedEventArgs args)
         {
             try
@@ -192,25 +224,20 @@ namespace ArtFinder
                 if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
                     return;
 
-                bool isE621Host = uri.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase);
-                bool isSiteApi = uri.Host.Equals("api.rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
-                                 (isE621Host && uri.AbsolutePath.StartsWith("/posts", StringComparison.OrdinalIgnoreCase));
-
-                if (!isSiteApi && _adBlocker.ShouldBlock(uri))
+                if (!IsProtectedSiteResource(uri) && _adBlocker.ShouldBlock(uri))
                 {
                     args.Response = _webViewEnv.CreateWebResourceResponse(
                         Stream.Null, 403, "Forbidden", "Content-Type: text/plain");
                     return;
                 }
 
-                // Basic Auth отправляется строго на сам e621.net по HTTPS для страниц/API сайта (без статики и чужих поддоменов)
-                if (_currentSite == "e621" &&
-                    isE621Host &&
-                    uri.Scheme == Uri.UriSchemeHttps &&
+                // Basic Auth отправляем только на JSON API запросы e621.net (чтобы неверный ключ не ронял открытие самого HTML-сайта в браузере)
+                if (uri.Scheme == Uri.UriSchemeHttps &&
+                    uri.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrEmpty(_cachedBase64Auth) &&
-                    (args.ResourceContext is CoreWebView2WebResourceContext.Document
-                        or CoreWebView2WebResourceContext.XmlHttpRequest
-                        or CoreWebView2WebResourceContext.Fetch))
+                    (uri.AbsolutePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase) ||
+                     args.ResourceContext is CoreWebView2WebResourceContext.XmlHttpRequest
+                         or CoreWebView2WebResourceContext.Fetch))
                 {
                     args.Request.Headers.SetHeader("Authorization", $"Basic {_cachedBase64Auth}");
                 }
@@ -237,11 +264,24 @@ namespace ArtFinder
                 var m = E621PostRegex.Match(url);
                 if (m.Success) _ = LoadE621Async(m.Groups[1].Value);
             }
+            else if (_currentSite == "rule34" && BooruApi.HasRule34Credentials(_r34UserId, _r34ApiKey))
+            {
+                // С API-ключами rule34 не нужно ждать полной загрузки DOM страницы поста — грузим через api.rule34.xxx сразу
+                if (url.Contains("page=post", StringComparison.OrdinalIgnoreCase) &&
+                    url.Contains("s=view", StringComparison.OrdinalIgnoreCase))
+                {
+                    var m = Rule34IdRegex.Match(url);
+                    if (m.Success) _ = LoadRule34Async(m.Groups[1].Value);
+                }
+            }
         }
 
         private void OnNavigationCompleted(object? s, CoreWebView2NavigationCompletedEventArgs e)
         {
             if (!e.IsSuccess || _currentSite != "rule34") return;
+            // Если ключи rule34 заданы, загрузка уже стартовала в OnSourceChanged (кроме случая, когда арт ещё не загружен)
+            if (BooruApi.HasRule34Credentials(_r34UserId, _r34ApiKey) && (_loadCts != null || ArtImage.Source != null))
+                return;
 
             string url = WebView.Source?.ToString() ?? "";
             if (!url.Contains("page=post", StringComparison.OrdinalIgnoreCase) ||
@@ -362,95 +402,89 @@ namespace ArtFinder
             {
                 SetStatus("⏳ Загрузка...");
 
-                var (status, json) = await FetchE621JsonAsync($"https://e621.net/posts/{postId}.json", token,
+                string json = await FetchE621JsonAsync($"https://e621.net/posts/{postId}.json", token,
                     onFallback: () => { if (version == _loadVersion) SetStatus("⏳ Загрузка через браузер..."); });
                 if (version != _loadVersion) return;
-                if (json == null)
+
+                var post = BooruApi.ParseE621SinglePost(json);
+                if (post.IsVideo)
                 {
-                    SetStatus($"❌ e621 API: {status}", error: true);
+                    ClearArt();
+                    string ext = !string.IsNullOrEmpty(post.FileUrl)
+                        ? Path.GetExtension(new Uri(BooruApi.NormalizeUrl(post.FileUrl)).AbsolutePath).TrimStart('.')
+                        : "video";
+                    SetStatus($"⚠ Пост {postId} — видео ({ext}). Поддерживаются только изображения.", error: true);
                     return;
                 }
 
-                using var doc = JsonDocument.Parse(json);
-                var post = doc.RootElement.GetProperty("post");
-
-                string? imgUrl = E621FileUrl(post);
-                if (string.IsNullOrEmpty(imgUrl))
+                if (string.IsNullOrEmpty(post.FileUrl))
                 {
-                    SetStatus("❌ Файл недоступен (возможно, заблокирован без авторизации)", error: true);
+                    ClearArt();
+                    string hint = string.IsNullOrEmpty(_cachedBase64Auth)
+                        ? "пост удалён или скрыт без авторизации (укажите логин и ключ в «⚙ API»)"
+                        : "пост удалён или заблокирован";
+                    SetStatus($"❌ Файл недоступен: {hint}", error: true);
                     return;
                 }
 
-                await LoadAndShowArtAsync(version, token, imgUrl, E621Tags(post), postId);
+                await LoadAndShowArtAsync(version, token, post.FileUrl, post.Tags, postId);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
             {
-                if (version == _loadVersion) SetStatus($"❌ e621: {DescribeError(ex)}", error: true);
+                if (version == _loadVersion) SetStatus($"❌ {DescribeError(ex)}", error: true);
             }
         }
 
-        private HttpRequestMessage CreateE621Request(string url)
+        private HttpRequestMessage CreateE621Request(string url, bool includeAuth = true)
         {
             var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("User-Agent",
-                $"ArtFinder/3.1 (by {(!string.IsNullOrEmpty(_e621Login) ? _e621Login : "Anonymous")} on e621)");
-            if (!string.IsNullOrEmpty(_cachedBase64Auth))
+            req.Headers.TryAddWithoutValidation("User-Agent", BooruApi.BuildE621UserAgent(_e621Login));
+            if (includeAuth && !string.IsNullOrEmpty(_cachedBase64Auth))
                 req.Headers.Authorization = new AuthenticationHeaderValue("Basic", _cachedBase64Auth);
             return req;
         }
 
-        private async Task<(string Status, string? Json)> FetchE621JsonAsync(
+        private async Task<string> FetchE621JsonAsync(
             string url, CancellationToken token, Action? onFallback = null)
         {
+            bool hasAuth = !string.IsNullOrEmpty(_cachedBase64Auth);
             try
             {
-                using var resp = await SendWithRetryAsync(() => CreateE621Request(url), token);
-                if (!resp.IsSuccessStatusCode) return ($"{(int)resp.StatusCode} {resp.ReasonPhrase}", null);
-                return ("200", await resp.Content.ReadAsStringAsync(token));
+                using var resp = await SendWithRetryAsync(() => CreateE621Request(url, includeAuth: true), token);
+                string body = await resp.Content.ReadAsStringAsync(token);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    throw new BooruApiException(
+                        BooruApi.DescribeE621HttpError(resp.StatusCode, body, hasAuth),
+                        resp.StatusCode,
+                        isAuthError: resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden);
+                }
+                return body;
             }
-            catch (HttpRequestException) when (!token.IsCancellationRequested && CanFetchViaWebView(url))
+            catch (HttpRequestException) when (!token.IsCancellationRequested)
             {
+                if (!await IsWebViewReadySafeAsync()) throw;
                 onFallback?.Invoke();
-                var (status, _, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: false)).Task.Unwrap();
-                token.ThrowIfCancellationRequested();
-                return status == 200 ? ("200", Encoding.UTF8.GetString(body)) : (status.ToString(), null);
+                byte[] bytes = await WebViewCdpDownloadBytesAsync(url, checkImageHeaders: false, token);
+                return Encoding.UTF8.GetString(bytes);
             }
-        }
-
-        private static string? E621FileUrl(JsonElement post) =>
-            post.TryGetProperty("file", out var file) && file.TryGetProperty("url", out var u) &&
-            u.ValueKind == JsonValueKind.String ? u.GetString() : null;
-
-        private static string E621Tags(JsonElement post)
-        {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            var sb = new StringBuilder();
-            if (post.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Object)
-                foreach (var cat in tags.EnumerateObject())
-                    foreach (var t in cat.Value.EnumerateArray())
-                    {
-                        string? tag = t.GetString();
-                        if (tag != null && seen.Add(tag))
-                        { if (sb.Length > 0) sb.Append("\n\n"); sb.Append(tag); }
-                    }
-            return sb.ToString();
         }
 
         private async Task LoadAndShowArtAsync(int version, CancellationToken token,
                                                string imgUrl, string tags, string postId)
         {
-            if (IsVideoUrl(imgUrl))
+            if (BooruApi.IsVideoUrl(imgUrl))
             {
                 ClearArt();
-                SetStatus($"⚠ Пост {postId} — видео ({Path.GetExtension(new Uri(NormalizeUrl(imgUrl)).AbsolutePath).TrimStart('.')}). Поддерживаются только изображения.", error: true);
+                SetStatus($"⚠ Пост {postId} — видео ({Path.GetExtension(new Uri(BooruApi.NormalizeUrl(imgUrl)).AbsolutePath).TrimStart('.')}). Поддерживаются только изображения.", error: true);
                 return;
             }
 
             var (bitmap, bytes) = await LoadImageAsync(imgUrl, token);
             if (version != _loadVersion) return;
 
-            string path = new Uri(NormalizeUrl(imgUrl)).AbsolutePath;
+            string path = new Uri(BooruApi.NormalizeUrl(imgUrl)).AbsolutePath;
             _currentImageFileName = Path.GetFileNameWithoutExtension(path);
             _currentOriginalExt = Path.GetExtension(path).ToLowerInvariant();
             _currentOriginalBytes = bytes;
@@ -459,23 +493,72 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  ЗАГРУЗКА АРТА — rule34
+        //  ЗАГРУЗКА АРТА — rule34 (официальный API + резерв через DOM)
         // ════════════════════════════════════════════════
+        private async Task<List<BooruPost>> FetchRule34ApiPostsAsync(string apiUrl, CancellationToken token)
+        {
+            using var resp = await SendWithRetryAsync(() =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+                req.Headers.TryAddWithoutValidation("User-Agent", _webViewUserAgent);
+                return req;
+            }, token);
+
+            string body = await resp.Content.ReadAsStringAsync(token);
+            if (!resp.IsSuccessStatusCode)
+                throw new BooruApiException($"api.rule34.xxx: HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}", resp.StatusCode);
+
+            return BooruApi.ParseRule34ApiPosts(body);
+        }
+
         private async Task LoadRule34Async(string postId)
         {
-            if (WebView.CoreWebView2 == null) return;
             var (version, token) = BeginLoad();
             try
             {
                 SetStatus("⏳ Загрузка...");
 
-                string json = await WebView.CoreWebView2.ExecuteScriptAsync(Rule34ExtractScript);
-                if (version != _loadVersion) return;
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
+                string imgUrl = "";
+                string tags = "";
 
-                string imgUrl = root.TryGetProperty("img", out var imgProp) ? (imgProp.GetString() ?? "") : "";
-                string tagStr = root.TryGetProperty("tags", out var tagsProp) ? (tagsProp.GetString() ?? "") : "";
+                // 1. Приоритет: официальный JSON API api.rule34.xxx при наличии ключей
+                if (BooruApi.HasRule34Credentials(_r34UserId, _r34ApiKey))
+                {
+                    try
+                    {
+                        string apiUrl = BooruApi.BuildRule34PostApiUrl(postId, _r34UserId, _r34ApiKey);
+                        var posts = await FetchRule34ApiPostsAsync(apiUrl, token);
+                        if (version != _loadVersion) return;
+                        if (posts.Count > 0 && !string.IsNullOrEmpty(posts[0].FileUrl))
+                        {
+                            imgUrl = posts[0].FileUrl!;
+                            tags = posts[0].Tags;
+                        }
+                    }
+                    catch (BooruApiException apiEx) when (apiEx.IsAuthError)
+                    {
+                        // Неверные ключи сразу показываем пользователю, чтобы не маскировать ошибку авторизации
+                        throw;
+                    }
+                    catch (Exception) when (!token.IsCancellationRequested && WebView.CoreWebView2 != null)
+                    {
+                        // При временном сетевом сбое API пробуем прочитать открытую страницу
+                    }
+                }
+
+                // 2. Резерв / анонимный режим: чтение напрямую из DOM открытой страницы поста в WebView2
+                if (string.IsNullOrEmpty(imgUrl))
+                {
+                    if (WebView.CoreWebView2 == null) return;
+                    string json = await WebView.CoreWebView2.ExecuteScriptAsync(Rule34ExtractScript);
+                    if (version != _loadVersion) return;
+                    using var doc = JsonDocument.Parse(json);
+                    var root = doc.RootElement;
+
+                    imgUrl = root.TryGetProperty("img", out var imgProp) ? (imgProp.GetString() ?? "") : "";
+                    string tagStr = root.TryGetProperty("tags", out var tagsProp) ? (tagsProp.GetString() ?? "") : "";
+                    tags = BooruApi.FormatSpaceSeparatedTags(tagStr);
+                }
 
                 if (string.IsNullOrEmpty(imgUrl))
                 {
@@ -483,12 +566,12 @@ namespace ArtFinder
                     return;
                 }
 
-                await LoadAndShowArtAsync(version, token, imgUrl, Rule34Tags(tagStr), postId);
+                await LoadAndShowArtAsync(version, token, imgUrl, tags, postId);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
             {
-                if (version == _loadVersion) SetStatus($"❌ rule34: {DescribeError(ex)}", error: true);
+                if (version == _loadVersion) SetStatus($"❌ {DescribeError(ex)}", error: true);
             }
         }
 
@@ -535,90 +618,173 @@ namespace ArtFinder
         private const string Rule34ExtractScript =
             "(function () {" + Rule34ExtractFn + " return r34Extract(document, location.href); })();";
 
-        private static string Rule34Tags(string spaceSeparated) =>
-            string.Join("\n\n", spaceSeparated.Split(' ', StringSplitOptions.RemoveEmptyEntries));
-
         // ════════════════════════════════════════════════
         //  ЗАГРУЗКА И ДЕКОДИРОВАНИЕ ИЗОБРАЖЕНИЙ
         // ════════════════════════════════════════════════
-        private static string NormalizeUrl(string url) =>
-            url.StartsWith("//", StringComparison.Ordinal) ? "https:" + url : url;
-
-        private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".webm", ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".swf", ".flv" };
-
-        private static bool IsVideoUrl(string url) =>
-            Uri.TryCreate(NormalizeUrl(url), UriKind.Absolute, out var u) &&
-            VideoExtensions.Contains(Path.GetExtension(u.AbsolutePath));
-
         private const long MaxImageBytes = 100L * 1024 * 1024;
 
         private async Task<(BitmapImage bitmap, byte[] bytes)> LoadImageAsync(string url, CancellationToken token)
         {
             byte[] bytes = await DownloadImageWithFallbackAsync(url, token);
-            // Декодируем тяжёлые PNG/JPEG в фоновом потоке, чтобы не блокировать UI-поток окна
             var bitmap = await Task.Run(() => DecodeImage(bytes), token);
             return (bitmap, bytes);
         }
 
-        private static HttpRequestMessage CreateCdnImageRequest(string url)
+        private HttpRequestMessage CreateCdnImageRequest(string url, string? cookieHeader = null)
         {
             var req = new HttpRequestMessage(HttpMethod.Get, url);
-            if (url.Contains("e621.net", StringComparison.OrdinalIgnoreCase))
+            bool isE621 = Uri.TryCreate(url, UriKind.Absolute, out var u) &&
+                          (u.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) ||
+                           u.Host.EndsWith(".e621.net", StringComparison.OrdinalIgnoreCase));
+
+            if (isE621)
+            {
+                // Правила e621 запрещают маскироваться под браузерный User-Agent
                 req.Headers.Referrer = new Uri("https://e621.net/");
-            else if (url.Contains("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
-                     url.Contains("booru.org", StringComparison.OrdinalIgnoreCase))
-                req.Headers.Referrer = new Uri("https://rule34.xxx/");
-            req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+                req.Headers.TryAddWithoutValidation("User-Agent", BooruApi.BuildE621UserAgent(_e621Login));
+            }
+            else
+            {
+                if (url.Contains("rule34.xxx", StringComparison.OrdinalIgnoreCase) ||
+                    url.Contains("booru.org", StringComparison.OrdinalIgnoreCase))
+                {
+                    req.Headers.Referrer = new Uri("https://rule34.xxx/");
+                }
+                req.Headers.TryAddWithoutValidation("User-Agent", _webViewUserAgent);
+                if (!string.IsNullOrEmpty(cookieHeader))
+                    req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+            }
             return req;
+        }
+
+        private async Task<string?> TryGetCookieHeaderForUrlAsync(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return null;
+            if (!u.Host.Contains("rule34.xxx", StringComparison.OrdinalIgnoreCase)) return null;
+
+            return await Dispatcher.InvokeAsync(async () =>
+            {
+                if (WebView.CoreWebView2 == null) return null;
+                try
+                {
+                    string origin = $"{u.Scheme}://{u.Host}";
+                    var cookies = await WebView.CoreWebView2.CookieManager.GetCookiesAsync(origin);
+                    if (cookies == null || cookies.Count == 0) return null;
+                    return string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
+                }
+                catch
+                {
+                    return null;
+                }
+            }).Task.Unwrap();
         }
 
         private async Task<byte[]> DownloadImageWithFallbackAsync(string url, CancellationToken token)
         {
-            url = NormalizeUrl(url);
+            url = BooruApi.NormalizeUrl(url);
+            string? cookieHeader = await TryGetCookieHeaderForUrlAsync(url);
             try
             {
-                return await DownloadImageBytesAsync(url, token);
+                return await DownloadImageBytesAsync(url, cookieHeader, token);
             }
-            catch (HttpRequestException) when (!token.IsCancellationRequested)
+            catch (Exception ex) when (ex is HttpRequestException or NotSupportedException &&
+                                       !token.IsCancellationRequested)
             {
-                if (!await CanFetchViaWebViewSafeAsync(url)) throw;
-                var (status, mediaType, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: true)).Task.Unwrap();
-                token.ThrowIfCancellationRequested();
-                if (status != 200) throw new HttpRequestException($"изображение: HTTP {status}");
-                CheckImageResponse(mediaType, body.Length);
-                return body;
+                if (!await IsWebViewReadySafeAsync()) throw;
+                return await WebViewCdpDownloadBytesAsync(url, checkImageHeaders: true, token);
             }
         }
 
-        // Потоковое скачивание сразу во временный .part-файл на диск без аллокации byte[] в LOH
-        private async Task DownloadImageToFileWithFallbackAsync(string url, string dstPath, CancellationToken token)
+        // Скачивает изображение во временный .part-файл (с резервом через Chromium CDP),
+        // одновременно считая на лету MD5-сумму потока без повторного чтения диска.
+        private async Task<(string TempPartPath, string Md5Hex)> DownloadImageToTempPartWithMd5Async(
+            string url, string dstPath, string? cachedCookieHeader, CancellationToken token)
         {
-            url = NormalizeUrl(url);
+            url = BooruApi.NormalizeUrl(url);
+            string? dir = Path.GetDirectoryName(dstPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tmp = $"{dstPath}.{Guid.NewGuid():N}.part";
+            string? cookies = cachedCookieHeader ?? await TryGetCookieHeaderForUrlAsync(url);
+
             try
             {
-                using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url), token);
-                resp.EnsureSuccessStatusCode();
-                CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, resp.Content.Headers.ContentLength);
+                try
+                {
+                    using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url, cookies), token);
+                    resp.EnsureSuccessStatusCode();
+                    CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, resp.Content.Headers.ContentLength);
 
-                await using var net = await resp.Content.ReadAsStreamAsync(token);
-                await using var limited = new MaxLengthReadStream(net, MaxImageBytes);
-                await AtomicFile.WriteStreamAsync(dstPath, limited, overwrite: true, token);
+                    using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+                    await using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    await using (var hashingOut = new HashingWriteStream(fs, md5))
+                    await using (var net = await resp.Content.ReadAsStreamAsync(token))
+                    await using (var limited = new MaxLengthReadStream(net, MaxImageBytes))
+                    {
+                        await limited.CopyToAsync(hashingOut, token);
+                    }
+                    return (tmp, Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant());
+                }
+                catch (Exception ex) when (ex is HttpRequestException or NotSupportedException &&
+                                           !token.IsCancellationRequested)
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    if (!await IsWebViewReadySafeAsync()) throw;
+
+                    using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+                    await using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    await using (var hashingOut = new HashingWriteStream(fs, md5))
+                    {
+                        await WebViewCdpDownloadToStreamAsync(url, hashingOut, checkImageHeaders: true, token);
+                    }
+                    return (tmp, Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant());
+                }
             }
-            catch (HttpRequestException) when (!token.IsCancellationRequested)
+            catch
             {
-                if (!await CanFetchViaWebViewSafeAsync(url)) throw;
-                var (status, mediaType, body) = await Dispatcher.InvokeAsync(() => WebViewFetchAsync(url, checkImageHeaders: true)).Task.Unwrap();
-                token.ThrowIfCancellationRequested();
-                if (status != 200) throw new HttpRequestException($"изображение: HTTP {status}");
-                CheckImageResponse(mediaType, body.Length);
-                await AtomicFile.WriteBytesAsync(dstPath, body, overwrite: true);
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
             }
         }
 
-        private static async Task<byte[]> DownloadImageBytesAsync(string url, CancellationToken token)
+        private sealed class HashingWriteStream : Stream
         {
-            using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url), token);
+            private readonly Stream _inner;
+            private readonly IncrementalHash _hash;
+
+            public HashingWriteStream(Stream inner, IncrementalHash hash)
+            {
+                _inner = inner;
+                _hash = hash;
+            }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => _inner.Length;
+            public override long Position { get => _inner.Position; set => throw new NotSupportedException(); }
+            public override void Flush() => _inner.Flush();
+            public override Task FlushAsync(CancellationToken cancellationToken) => _inner.FlushAsync(cancellationToken);
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                _hash.AppendData(buffer, offset, count);
+                _inner.Write(buffer, offset, count);
+            }
+
+            public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                _hash.AppendData(buffer.Span);
+                await _inner.WriteAsync(buffer, cancellationToken);
+            }
+        }
+
+        private async Task<byte[]> DownloadImageBytesAsync(string url, string? cookieHeader, CancellationToken token)
+        {
+            using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url, cookieHeader), token);
             resp.EnsureSuccessStatusCode();
             long? contentLen = resp.Content.Headers.ContentLength;
             CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, contentLen);
@@ -626,7 +792,6 @@ namespace ArtFinder
             await using var net = await resp.Content.ReadAsStreamAsync(token);
             if (contentLen is > 0 and <= MaxImageBytes)
             {
-                // Точный размер известен — читаем напрямую в один массив без второго копирования MemoryStream.ToArray()
                 byte[] buffer = new byte[(int)contentLen.Value];
                 int offset = 0;
                 while (offset < buffer.Length)
@@ -644,7 +809,6 @@ namespace ArtFinder
             return mem.ToArray();
         }
 
-        // Защищает потоковое чтение chunked-ответов без Content-Length от превышения лимита в 100 МБ
         private sealed class MaxLengthReadStream : Stream
         {
             private readonly Stream _inner;
@@ -694,7 +858,11 @@ namespace ArtFinder
             if (!string.IsNullOrEmpty(mediaType) &&
                 !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
                 !mediaType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                if (mediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase))
+                    throw new NotSupportedException("сервер вернул HTML-страницу защиты вместо изображения (проверьте сайт в браузере слева или укажите API-ключи в «⚙ API»)");
                 throw new NotSupportedException($"сервер вернул {mediaType}, а не изображение");
+            }
             if (length > MaxImageBytes)
                 throw new NotSupportedException($"файл слишком большой ({length / 1024 / 1024} МБ)");
         }
@@ -712,7 +880,7 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  СЕТЬ: повторы (включая 429 / 5xx) и запасной путь через WebView2
+        //  СЕТЬ: повторы (включая 429 / 5xx) и загрузка через Chromium CDP
         // ════════════════════════════════════════════════
         private const int MaxAttempts = 4;
 
@@ -737,8 +905,7 @@ namespace ArtFinder
                         return TimeSpan.FromMilliseconds(Math.Min(diff.TotalMilliseconds, 15_000));
                 }
             }
-            // Экспоненциальная пауза: 500 мс, 1200 мс, 2500 мс
-            int ms = attempt switch { 1 => 500, 2 => 1200, _ => 2500 };
+            int ms = attempt switch { 1 => 600, 2 => 1400, _ => 2800 };
             return TimeSpan.FromMilliseconds(ms);
         }
 
@@ -774,49 +941,135 @@ namespace ArtFinder
             }
         }
 
-        private Task<bool> CanFetchViaWebViewSafeAsync(string url) =>
+        private Task<bool> IsWebViewReadySafeAsync() =>
             Dispatcher.CheckAccess()
-                ? Task.FromResult(CanFetchViaWebView(url))
-                : Dispatcher.InvokeAsync(() => CanFetchViaWebView(url)).Task;
+                ? Task.FromResult(WebView.CoreWebView2 != null)
+                : Dispatcher.InvokeAsync(() => WebView.CoreWebView2 != null).Task;
 
-        private bool CanFetchViaWebView(string url) =>
-            WebView.CoreWebView2 != null &&
-            Uri.TryCreate(url, UriKind.Absolute, out var target) &&
-            (target.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase) ||
-             target.Host.EndsWith(".e621.net", StringComparison.OrdinalIgnoreCase)) &&
-            Uri.TryCreate(WebView.CoreWebView2.Source, UriKind.Absolute, out var page) &&
-            page.Host.Equals("e621.net", StringComparison.OrdinalIgnoreCase);
+        private Task<string> CallCdpSafeAsync(string method, string parametersJson) =>
+            Dispatcher.CheckAccess()
+                ? CallCdpCoreAsync(method, parametersJson)
+                : Dispatcher.InvokeAsync(() => CallCdpCoreAsync(method, parametersJson)).Task.Unwrap();
 
-        // Проверяет заголовки и размер прямо в JS до вычитывания всего тела в память
-        private async Task<(int status, string mediaType, byte[] body)> WebViewFetchAsync(string url, bool checkImageHeaders)
+        private Task<string> CallCdpCoreAsync(string method, string parametersJson)
         {
-            string guardJs = checkImageHeaders
-                ? $"const ct = (r.headers.get('content-type') || '').split(';')[0].trim();" +
-                  $"const cl = parseInt(r.headers.get('content-length') || '0', 10);" +
-                  $"if (r.ok && ct && !ct.toLowerCase().startsWith('image/') && ct.toLowerCase() !== 'application/octet-stream') " +
-                  $"  return {{ status: 415, type: ct, data: '' }};" +
-                  $"if (cl > {MaxImageBytes}) throw new Error('файл слишком большой');"
-                : "const ct = (r.headers.get('content-type') || '').split(';')[0].trim();";
+            if (WebView.CoreWebView2 == null)
+                throw new HttpRequestException("браузер ещё не готов");
+            return WebView.CoreWebView2.CallDevToolsProtocolMethodAsync(method, parametersJson);
+        }
 
-            string script = "(async () => {" +
-                $"const r = await fetch({JsonSerializer.Serialize(url)});" +
-                guardJs +
-                "if (!r.ok) return { status: r.status, type: ct, data: '' };" +
-                "const b = new Uint8Array(await r.arrayBuffer());" +
-                $"if (b.length > {MaxImageBytes}) throw new Error('файл слишком большой');" +
-                "let chunks = [];" +
-                "for (let i = 0; i < b.length; i += 0x8000) chunks.push(String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)));" +
-                "return { status: r.status, type: ct, data: btoa(chunks.join('')) };" +
-                "})()";
+        // Загрузка любого ресурса (e621 / static1.e621 / wimg.rule34 / api-cdn.rule34) напрямую через сетевой стек Chromium
+        // (BoringSSL + cookies + кеш браузера) без CORS-ограничений и без гигантских строк в памяти.
+        private async Task WebViewCdpDownloadToStreamAsync(string url, Stream destination, bool checkImageHeaders, CancellationToken ct)
+        {
+            string ftJson = await CallCdpSafeAsync("Page.getFrameTree", "{}");
+            string frameId;
+            using (var ftDoc = JsonDocument.Parse(ftJson))
+            {
+                frameId = ftDoc.RootElement.GetProperty("frameTree").GetProperty("frame").GetProperty("id").GetString()
+                          ?? throw new HttpRequestException("не удалось получить контекст фрейма браузера");
+            }
 
-            var value = await EvaluateInPageAsync(script);
-            int status = value.GetProperty("status").GetInt32();
-            string mediaType = value.GetProperty("type").GetString() ?? "";
-            string b64 = value.GetProperty("data").GetString() ?? "";
-            if (status == 415)
-                throw new NotSupportedException($"сервер вернул {mediaType}, а не изображение");
+            string loadArgs = JsonSerializer.Serialize(new
+            {
+                frameId,
+                url,
+                options = new { disableCache = false, includeCredentials = true }
+            });
 
-            return (status, mediaType, b64.Length > 0 ? Convert.FromBase64String(b64) : Array.Empty<byte>());
+            string resJson = await CallCdpSafeAsync("Network.loadNetworkResource", loadArgs);
+            string? streamHandle = null;
+            int statusCode = 0;
+            bool netSuccess = false;
+            string? contentType = null;
+            long? contentLen = null;
+
+            using (var resDoc = JsonDocument.Parse(resJson))
+            {
+                var res = resDoc.RootElement.GetProperty("resource");
+                netSuccess = res.TryGetProperty("success", out var sp) && sp.ValueKind == JsonValueKind.True;
+                if (res.TryGetProperty("httpStatusCode", out var sc) && sc.TryGetInt32(out var code))
+                    statusCode = code;
+                if (res.TryGetProperty("stream", out var st) && st.ValueKind == JsonValueKind.String)
+                    streamHandle = st.GetString();
+
+                if (res.TryGetProperty("headers", out var hdrs) && hdrs.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in hdrs.EnumerateObject())
+                    {
+                        if (prop.Name.Equals("content-type", StringComparison.OrdinalIgnoreCase))
+                            contentType = (prop.Value.GetString() ?? "").Split(';')[0].Trim();
+                        else if (prop.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase) &&
+                                 long.TryParse(prop.Value.GetString(), out var cl))
+                            contentLen = cl;
+                    }
+                }
+            }
+
+            try
+            {
+                if (!netSuccess || statusCode != 200)
+                {
+                    throw new HttpRequestException(statusCode > 0
+                        ? $"изображение: HTTP {statusCode}"
+                        : "не удалось загрузить ресурс через стек браузера");
+                }
+
+                if (checkImageHeaders)
+                    CheckImageResponse(contentType, contentLen);
+
+                if (string.IsNullOrEmpty(streamHandle))
+                    throw new HttpRequestException("браузер вернул пустой поток данных");
+
+                long totalWritten = 0;
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string readArgs = JsonSerializer.Serialize(new { handle = streamHandle, size = 131072 });
+                    string chunkJson = await CallCdpSafeAsync("IO.read", readArgs);
+
+                    byte[] bytes;
+                    bool eof;
+                    using (var chunkDoc = JsonDocument.Parse(chunkJson))
+                    {
+                        var root = chunkDoc.RootElement;
+                        string data = root.TryGetProperty("data", out var dp) ? (dp.GetString() ?? "") : "";
+                        bool isB64 = root.TryGetProperty("base64Encoded", out var bp) && bp.ValueKind == JsonValueKind.True;
+                        eof = root.TryGetProperty("eof", out var ep) && ep.ValueKind == JsonValueKind.True;
+                        bytes = data.Length == 0
+                            ? Array.Empty<byte>()
+                            : (isB64 ? Convert.FromBase64String(data) : Encoding.UTF8.GetBytes(data));
+                    }
+
+                    if (bytes.Length > 0)
+                    {
+                        totalWritten += bytes.Length;
+                        if (totalWritten > MaxImageBytes)
+                            throw new NotSupportedException($"файл слишком большой (более {MaxImageBytes / 1024 / 1024} МБ)");
+                        await destination.WriteAsync(bytes, ct);
+                    }
+
+                    if (eof) break;
+                }
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(streamHandle))
+                {
+                    try
+                    {
+                        await CallCdpSafeAsync("IO.close", JsonSerializer.Serialize(new { handle = streamHandle }));
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private async Task<byte[]> WebViewCdpDownloadBytesAsync(string url, bool checkImageHeaders, CancellationToken ct)
+        {
+            using var mem = new MemoryStream(256 * 1024);
+            await WebViewCdpDownloadToStreamAsync(url, mem, checkImageHeaders, ct);
+            return mem.ToArray();
         }
 
         private async Task<JsonElement> EvaluateInPageAsync(string expression)
@@ -930,7 +1183,6 @@ namespace ArtFinder
                 return;
             }
 
-            // Пересчитываем фильтрацию тегов поста только когда сменился сам пост, а не на каждую букву в поле главного тега
             if (!string.Equals(_partitionedSourceTags, _currentTags, StringComparison.Ordinal))
             {
                 (_cachedAllowedTags, _cachedRemovedTags) = TagFilter.Partition(_currentTags);
@@ -1381,15 +1633,21 @@ namespace ArtFinder
 
         private void BtnApiSettings_Click(object s, RoutedEventArgs e)
         {
-            var dlg = new ApiSettingsWindow(_e621Login, _e621ApiKey) { Owner = this };
+            var dlg = new ApiSettingsWindow(
+                _e621Login, _e621ApiKey,
+                _r34UserId, _r34ApiKey,
+                _http, _webViewUserAgent)
+            { Owner = this };
 
             if (dlg.ShowDialog() == true)
             {
                 _e621Login = dlg.E621Login;
                 _e621ApiKey = dlg.E621ApiKey;
+                _r34UserId = dlg.Rule34UserId;
+                _r34ApiKey = dlg.Rule34ApiKey;
                 SaveSettings();
                 UpdateHttpAuth();
-                if (_currentSite == "e621") WebView.Reload();
+                WebView.Reload();
             }
         }
 
@@ -1489,20 +1747,10 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  АВТОРИЗАЦИЯ И DPAPI-ШИФРОВАНИЕ КЛЮЧА
+        //  АВТОРИЗАЦИЯ И DPAPI-ШИФРОВАНИЕ КЛЮЧЕЙ
         // ════════════════════════════════════════════════
-        private void UpdateHttpAuth()
-        {
-            if (!string.IsNullOrEmpty(_e621Login) && !string.IsNullOrEmpty(_e621ApiKey))
-            {
-                _cachedBase64Auth = Convert.ToBase64String(
-                    Encoding.UTF8.GetBytes($"{_e621Login}:{_e621ApiKey}"));
-            }
-            else
-            {
-                _cachedBase64Auth = "";
-            }
-        }
+        private void UpdateHttpAuth() =>
+            _cachedBase64Auth = BooruApi.BuildE621BasicAuth(_e621Login, _e621ApiKey);
 
         private static string ProtectSecret(string plain)
         {
@@ -1583,6 +1831,8 @@ namespace ArtFinder
                     lockedH = _lockedH,
                     e621Login = _e621Login,
                     e621ApiKeyProtected = ProtectSecret(_e621ApiKey),
+                    r34UserId = _r34UserId,
+                    r34ApiKeyProtected = ProtectSecret(_r34ApiKey),
                     window = CaptureWindowPlacement(),
                     tools = CaptureToolSettings()
                 }, new JsonSerializerOptions { WriteIndented = true });
@@ -1610,18 +1860,17 @@ namespace ArtFinder
                 _lockCropSize = r.TryGetProperty("lockCropSize", out var v3) && v3.ValueKind == JsonValueKind.True;
                 _lockedW = r.TryGetProperty("lockedW", out var v4) && v4.TryGetDouble(out var lw) && lw > 0 ? lw : DefaultLockedSize;
                 _lockedH = r.TryGetProperty("lockedH", out var v5) && v5.TryGetDouble(out var lh) && lh > 0 ? lh : DefaultLockedSize;
-                _e621Login = G("e621Login");
 
-                string protectedKey = G("e621ApiKeyProtected");
-                if (!string.IsNullOrEmpty(protectedKey))
-                {
-                    _e621ApiKey = UnprotectSecret(protectedKey);
-                }
-                else
-                {
-                    // Прозрачная миграция открытого ключа из старого формата settings.json
-                    _e621ApiKey = G("e621ApiKey");
-                }
+                string rawE6Login = G("e621Login");
+                string protectedE6Key = G("e621ApiKeyProtected");
+                string rawE6Key = !string.IsNullOrEmpty(protectedE6Key) ? UnprotectSecret(protectedE6Key) : G("e621ApiKey");
+                (_e621Login, _e621ApiKey) = BooruApi.NormalizeE621Credentials(rawE6Login, rawE6Key);
+
+                string rawR34User = G("r34UserId");
+                string protectedR34Key = G("r34ApiKeyProtected");
+                string rawR34Key = !string.IsNullOrEmpty(protectedR34Key) ? UnprotectSecret(protectedR34Key) : G("r34ApiKey");
+                (_r34UserId, _r34ApiKey) = BooruApi.NormalizeRule34Credentials(rawR34User, rawR34Key);
+
                 UpdateHttpAuth();
 
                 if (r.TryGetProperty("tools", out var tools) && tools.ValueKind == JsonValueKind.Object)

@@ -304,14 +304,23 @@
                     <StackPanel Grid.Row="0">
                         <TextBlock Text="Скачать всё из поиска" Style="{StaticResource ToolTitle}"/>
                         <TextBlock Style="{StaticResource ToolHint}"
-                                   Text="Сохраняет оригиналы всех артов из поиска, открытого слева (e621 или rule34), в папку сохранения — с тегами, как кнопка «Сохранить оригинал». Видео пропускаются. Окно при этом остаётся свободным."/>
+                                   Text="Сохраняет оригиналы артов и .txt-описания в папку сохранения. Видео пропускаются. Поддерживается одновременная закачка сразу с обоих сайтов с автоматическим отсевом дубликатов."/>
                         <Border Background="{StaticResource BgCard}" CornerRadius="4" Padding="8,6" Margin="0,10,0,8">
                             <TextBlock x:Name="TxtSaverSearch" TextWrapping="Wrap" FontSize="12"
                                        Foreground="{StaticResource TextPrimary}"
                                        Text="Откройте страницу поиска на e621 или rule34"/>
                         </Border>
+                        <Label Content="ТЕГИ ДЛЯ СКАЧИВАНИЯ (ПОДХВАТЫВАЮТСЯ ИЗ ПОИСКА ИЛИ ВВОДЯТСЯ ВРУЧНУЮ)" Target="{Binding ElementName=TxtSaverTags}"/>
+                        <TextBox x:Name="TxtSaverTags" Margin="0,0,0,6"
+                                 Tag="теги через пробел (например: wolf solo)"
+                                 ToolTip="По этим тегам идёт скачивание (в том числе одновременно с обоих сайтов)"/>
+                        <CheckBox x:Name="ChkSaverBothSites" Content="Скачивать одновременно с обоих сайтов (e621 + rule34)"
+                                  Checked="ChkSaverBothSites_Changed" Unchecked="ChkSaverBothSites_Changed"
+                                  ToolTip="Параллельно выкачивает уникальные арты сразу с e621.net и rule34.xxx в одну папку"/>
+                        <CheckBox x:Name="ChkSaverDedup" Content="Умный отсев дубликатов (хеш картинки + хеш тегов)" IsChecked="True"
+                                  ToolTip="Сверяет контрольные суммы изображения (MD5 + визуальный dHash) и тегов — отсекает дубликаты даже с другими ID, именами файлов в датасете или пережатием PNG/JPG"/>
                         <CheckBox x:Name="ChkSaverFromCurrent" Content="Начать с текущей страницы поиска" IsChecked="True"/>
-                        <CheckBox x:Name="ChkSaverSkipExisting" Content="Пропускать уже сохранённые" IsChecked="True"
+                        <CheckBox x:Name="ChkSaverSkipExisting" Content="Пропускать уже сохранённые имена файлов" IsChecked="True"
                                   ToolTip="Можно остановить и потом продолжить с того же места"/>
                         <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                             <TextBlock Text="Не больше" Style="{StaticResource FieldText}" Margin="0,0,8,0"/>
@@ -333,7 +342,7 @@
                                     Height="36" IsEnabled="False" Click="BtnJobStop_Click"/>
                         </Grid>
                         <TextBlock x:Name="TxtSaverStats" Margin="0,8,0,0" FontSize="12" Foreground="{StaticResource TextMuted}"
-                                   Text="Сохранено: 0  ·  Пропущено: 0  ·  Ошибок: 0"/>
+                                   Text="Сохранено: 0  ·  Дубликаты: 0  ·  Пропущено: 0  ·  Ошибок: 0"/>
                     </StackPanel>
                     <TextBox x:Name="LogSaver" Grid.Row="2" Style="{StaticResource LogBox}"/>
                 </Grid>

@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="ArtFinder.csproj" />
+  <Project Path="Tests/ArtFinder.Tests.csproj" />
 </Solution>

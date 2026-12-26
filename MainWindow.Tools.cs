@@ -16,10 +16,11 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 using ArtFinder.Tools;
+using Microsoft.Web.WebView2.Core;
 
 namespace ArtFinder
 {
-    // Вкладки правой панели: пакетное скачивание («Скачать всё») и «Зеркало» датасета.
+    // Вкладки правой панели: пакетное скачивание («Скачать всё» с кросс-сайтовой дедупликацией) и «Зеркало» датасета.
     public partial class MainWindow
     {
         // ════════════════════════════════════════════════
@@ -35,6 +36,12 @@ namespace ArtFinder
 
         private void DigitsOnly_PreviewTextInput(object s, TextCompositionEventArgs e) =>
             e.Handled = !e.Text.All(char.IsAsciiDigit);
+
+        private void ChkSaverBothSites_Changed(object s, RoutedEventArgs e)
+        {
+            if (TxtSaverSearch == null) return;
+            UpdateSaverSearch(WebView?.Source?.ToString() ?? "");
+        }
 
         // ════════════════════════════════════════════════
         //  ФОНОВЫЕ ЗАДАЧИ
@@ -231,30 +238,35 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  СКАЧАТЬ ВСЁ
+        //  СКАЧАТЬ ВСЁ (ОДИН ИЛИ ОБА САЙТА ПАРАЛЛЕЛЬНО + ДЕДУПЛИКАЦИЯ)
         // ════════════════════════════════════════════════
         private const string SaverJobName = "Скачать всё";
         private const int Rule34PageSize = 42;
-        private const int E621CdnParallelism = 4;
+        private const int CdnParallelism = 4;
 
-        private sealed record SearchInfo(string Site, string Tags, int Start);
+        internal sealed record SearchInfo(string Site, string Tags, int Start);
 
         private sealed record SaverOptions(
             SearchInfo Search,
+            bool BothSites,
+            bool DedupByContentAndTags,
             bool FromCurrent,
             bool SkipExisting,
             int Limit,
             string Folder,
             string MainTag,
+            string MirrorSuffix,
+            string Rule34UserId,
+            string Rule34ApiKey,
             string? Rule34CookieHeader);
 
         private sealed class SaverStats
         {
-            public int Saved, Skipped, Existing, Errors, ErrorsInRow;
+            public int Saved, Duplicates, Skipped, Hidden, Existing, Errors, ErrorsInRow;
             public int ReservedSlots;
         }
 
-        private static SearchInfo? ParseSearch(string url)
+        internal static SearchInfo? ParseSearch(string url)
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return null;
             var q = HttpUtility.ParseQueryString(u.Query);
@@ -264,6 +276,7 @@ namespace ArtFinder
                 {
                     if (!u.AbsolutePath.StartsWith("/posts", StringComparison.OrdinalIgnoreCase)) return null;
                     bool postPage = Regex.IsMatch(u.AbsolutePath, @"^/posts/\d+");
+                    if (postPage && q["q"] == null) return null;
                     string tags = ((postPage ? q["q"] : q["tags"]) ?? "").Trim();
                     int page = !postPage && int.TryParse(q["page"], out var p) && p > 0 ? p : 1;
                     return new SearchInfo("e621", tags, page);
@@ -271,9 +284,15 @@ namespace ArtFinder
                 case "rule34":
                 {
                     if (!string.Equals(q["page"], "post", StringComparison.OrdinalIgnoreCase)) return null;
+                    string? mode = q["s"];
+                    if (!string.Equals(mode, "list", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrWhiteSpace(q["tags"])) return null;
+                    }
                     string tags = (q["tags"] ?? "").Trim();
-                    if (tags == "all") tags = "";
-                    int pid = q["s"] == "list" && int.TryParse(q["pid"], out var o) && o > 0 ? o : 0;
+                    if (tags.Equals("all", StringComparison.OrdinalIgnoreCase)) tags = "";
+                    int pid = string.Equals(mode, "list", StringComparison.OrdinalIgnoreCase) &&
+                              int.TryParse(q["pid"], out var o) && o > 0 ? o : 0;
                     return new SearchInfo("rule34", tags, pid);
                 }
             }
@@ -284,10 +303,24 @@ namespace ArtFinder
 
         private void UpdateSaverSearch(string url)
         {
+            bool both = ChkSaverBothSites?.IsChecked == true;
             var s = ParseSearch(url);
+
+            if (s != null && TxtSaverTags != null && !TxtSaverTags.IsKeyboardFocused && _jobCts == null)
+            {
+                TxtSaverTags.Text = s.Tags;
+            }
+
+            if (both)
+            {
+                string manualTags = (TxtSaverTags?.Text ?? "").Trim();
+                TxtSaverSearch.Text = $"Режим: e621 + rule34 одновременно  ·  теги: {(manualTags.Length > 0 ? manualTags : "(из поля ниже)")}";
+                return;
+            }
+
             if (s == null)
             {
-                TxtSaverSearch.Text = "Откройте страницу поиска на e621 или rule34";
+                TxtSaverSearch.Text = $"Сайт: {_currentSite}  ·  откройте страницу поиска слева или введите теги ниже";
                 return;
             }
             int page = SearchPageNo(s);
@@ -295,10 +328,16 @@ namespace ArtFinder
                                   (page > 1 ? $"  ·  страница {page}" : "");
         }
 
-        private void UpdateSaverStats(SaverStats st) =>
+        private void UpdateSaverStats(SaverStats st)
+        {
+            int skippedTotal = Volatile.Read(ref st.Skipped) +
+                               Volatile.Read(ref st.Hidden) +
+                               Volatile.Read(ref st.Existing);
             TxtSaverStats.Text = $"Сохранено: {Volatile.Read(ref st.Saved)}  ·  " +
-                                 $"Пропущено: {Volatile.Read(ref st.Skipped) + Volatile.Read(ref st.Existing)}  ·  " +
+                                 $"Дубликаты: {Volatile.Read(ref st.Duplicates)}  ·  " +
+                                 $"Пропущено: {skippedTotal}  ·  " +
                                  $"Ошибок: {Volatile.Read(ref st.Errors)}";
+        }
 
         private async Task<string?> TryGetRule34CookieHeaderAsync()
         {
@@ -315,20 +354,76 @@ namespace ArtFinder
             }
         }
 
+        // Если запущено параллельное скачивание e621 + rule34 БЕЗ API-ключей rule34,
+        // а браузер слева открыт на e621 — переключаем вкладку браузера на поиск rule34,
+        // чтобы e621 работал напрямую по JSON API, а rule34 параллельно читал через открытый браузер.
+        private async Task EnsureRule34TabForDualSiteBrowserModeAsync(string tags, JobContext job, CancellationToken ct)
+        {
+            if (WebView.CoreWebView2 == null) return;
+            string currentUrl = WebView.Source?.ToString() ?? "";
+            if (SiteOf(currentUrl) == "rule34") return;
+
+            string encodedTags = Uri.EscapeDataString(tags.Length > 0 ? tags : "all");
+            string targetUrl = $"https://rule34.xxx/index.php?page=post&s=list&tags={encodedTags}";
+            job.Log("[rule34] Ключи API не заданы — открываю поиск rule34.xxx в браузере слева для параллельной работы…");
+
+            var navTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Handler(object? sender, CoreWebView2NavigationCompletedEventArgs args)
+            {
+                WebView.CoreWebView2.NavigationCompleted -= Handler;
+                navTcs.TrySetResult(args.IsSuccess);
+            }
+
+            WebView.CoreWebView2.NavigationCompleted += Handler;
+            try
+            {
+                WebView.CoreWebView2.Navigate(targetUrl);
+                using var reg = ct.Register(() => navTcs.TrySetCanceled(ct));
+                await Task.WhenAny(navTcs.Task, Task.Delay(10_000, ct));
+            }
+            finally
+            {
+                if (WebView.CoreWebView2 != null)
+                    WebView.CoreWebView2.NavigationCompleted -= Handler;
+            }
+        }
+
         private async void BtnSaverStart_Click(object s, RoutedEventArgs e)
         {
             if (_jobCts != null) return;
-            var search = ParseSearch(WebView.Source?.ToString() ?? "");
-            if (search == null)
-            {
-                SetStatus("⚠ Слева должна быть открыта страница поиска e621 или rule34.", error: true);
-                return;
-            }
             if (string.IsNullOrEmpty(_savePath))
             {
                 SetStatus("⚠ Выберите папку сохранения на вкладке «Кроп».", error: true);
                 return;
             }
+
+            bool bothSites = ChkSaverBothSites.IsChecked == true;
+            var openSearch = ParseSearch(WebView.Source?.ToString() ?? "");
+            string manualTags = Regex.Replace((TxtSaverTags.Text ?? "").Trim(), @"\s+", " ");
+            if (manualTags.Equals("all", StringComparison.OrdinalIgnoreCase)) manualTags = "";
+
+            SearchInfo search;
+            if (bothSites)
+            {
+                string effectiveTags = manualTags.Length > 0 ? manualTags : (openSearch?.Tags ?? "");
+                search = new SearchInfo("both", effectiveTags, 1);
+            }
+            else if (openSearch != null)
+            {
+                // Если пользователь вручную изменил теги в поле, используем их и начинаем с 1-й страницы
+                bool sameTags = string.Equals(manualTags, openSearch.Tags, StringComparison.OrdinalIgnoreCase) || manualTags.Length == 0;
+                search = sameTags ? openSearch : new SearchInfo(openSearch.Site, manualTags, openSearch.Site == "e621" ? 1 : 0);
+            }
+            else if (manualTags.Length > 0)
+            {
+                search = new SearchInfo(_currentSite, manualTags, _currentSite == "e621" ? 1 : 0);
+            }
+            else
+            {
+                SetStatus("⚠ Откройте страницу поиска слева или введите теги для скачивания.", error: true);
+                return;
+            }
+
             int limit = int.TryParse(TxtSaverLimit.Text, out var l) && l > 0 ? l : 0;
             if (search.Tags.Length == 0 && limit == 0)
             {
@@ -336,33 +431,51 @@ namespace ArtFinder
                 return;
             }
 
-            string? r34Cookies = search.Site == "rule34" ? await TryGetRule34CookieHeaderAsync() : null;
-            var opt = new SaverOptions(
-                search,
-                ChkSaverFromCurrent.IsChecked == true,
-                ChkSaverSkipExisting.IsChecked == true,
-                limit,
-                _savePath,
-                _mainTag,
-                r34Cookies);
+            string mirrorSuffix = DatasetMirror.IsValidSuffix(TxtMirrorSuffix.Text.Trim())
+                ? TxtMirrorSuffix.Text.Trim()
+                : DatasetMirror.DefaultSuffix;
 
-            SaveSettings();
             var job = BeginJob(SaverJobName, LogSaver);
             var st = new SaverStats();
             UpdateSaverStats(st);
+
             try
             {
+                if (bothSites && !BooruApi.HasRule34Credentials(_r34UserId, _r34ApiKey))
+                {
+                    await EnsureRule34TabForDualSiteBrowserModeAsync(search.Tags, job, job.Token);
+                }
+
+                string? r34Cookies = (bothSites || search.Site == "rule34") ? await TryGetRule34CookieHeaderAsync() : null;
+                var opt = new SaverOptions(
+                    search,
+                    bothSites,
+                    ChkSaverDedup.IsChecked == true,
+                    ChkSaverFromCurrent.IsChecked == true && !bothSites,
+                    ChkSaverSkipExisting.IsChecked == true,
+                    limit,
+                    _savePath,
+                    _mainTag,
+                    mirrorSuffix,
+                    _r34UserId,
+                    _r34ApiKey,
+                    r34Cookies);
+
+                SaveSettings();
+
                 var task = RunSaverAsync(opt, job, st);
                 _activeJobTask = task;
                 await task;
                 UpdateSaverStats(st);
-                SetStatus($"✔ Скачать всё: сохранено {st.Saved}, пропущено {st.Skipped + st.Existing}, ошибок {st.Errors}",
+
+                int skippedTotal = st.Skipped + st.Hidden + st.Existing;
+                SetStatus($"✔ Скачать всё: сохранено {st.Saved}, дубликатов {st.Duplicates}, пропущено {skippedTotal}, ошибок {st.Errors}",
                           error: false);
             }
             catch (OperationCanceledException) when (job.Token.IsCancellationRequested)
             {
                 job.Log("\nОстановлено пользователем.");
-                SetStatus($"Скачивание остановлено: сохранено {st.Saved}");
+                SetStatus($"Скачивание остановлено: сохранено {st.Saved}, отсеяно дубликатов {st.Duplicates}");
             }
             catch (Exception ex)
             {
@@ -371,7 +484,8 @@ namespace ArtFinder
             }
             finally
             {
-                job.Log($"\nИтого: сохранено {st.Saved}, уже было {st.Existing}, пропущено (видео) {st.Skipped}, ошибок {st.Errors}");
+                string hiddenNote = st.Hidden > 0 ? $", скрыто без авторизации {st.Hidden}" : "";
+                job.Log($"\nИтого: сохранено уникальных {st.Saved}, дубликатов отсеяно {st.Duplicates}, уже было по имени {st.Existing}, видео {st.Skipped}{hiddenNote}, ошибок {st.Errors}");
                 UpdateSaverStats(st);
                 EndJob();
             }
@@ -380,13 +494,14 @@ namespace ArtFinder
         private async Task RunSaverAsync(SaverOptions o, JobContext job, SaverStats st)
         {
             var ct = job.Token;
-            job.Log($"Сайт: {o.Search.Site}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»" +
-                    (o.Limit > 0 ? $", не больше {o.Limit}" : ""));
+            string sitesDesc = o.BothSites ? "e621.net + rule34.xxx (параллельно)" : o.Search.Site;
+            job.Log($"Источник: {sitesDesc}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»" +
+                    (o.Limit > 0 ? $", лимит уникальных артов: {o.Limit}" : ""));
             job.Log($"Папка: {o.Folder}");
-            job.Report(0, o.Limit, "индексация папки…");
 
-            // Один раз читаем список существующих файлов в память вместо тысяч File.Exists на диске
             Directory.CreateDirectory(o.Folder);
+
+            using var dedup = o.DedupByContentAndTags ? new DatasetDeduplicator() : null;
             var existingFiles = await Task.Run(() =>
             {
                 var dict = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
@@ -397,6 +512,15 @@ namespace ArtFinder
                 }
                 return dict;
             }, ct);
+
+            if (dedup != null)
+            {
+                job.Report(0, o.Limit, "расчёт контрольных сумм датасета…");
+                int indexed = await Task.Run(() =>
+                    dedup.IndexExistingFolder(o.Folder, o.MainTag, o.MirrorSuffix, ct), ct);
+                if (indexed > 0)
+                    job.Log($"Индекс дедупликации: проиндексировано {indexed} существующих артов в папке (хеши картинок + тегов).");
+            }
 
             job.Report(0, o.Limit, "получаю список…");
 
@@ -419,89 +543,239 @@ namespace ArtFinder
 
             bool IsLimitReached() => o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit;
 
-            async Task<bool> ProcessPostAsync(string id, int pageNo, Func<Task<(string? Url, string Tags)>> resolve)
+            async Task<bool> ProcessPostAsync(string siteTag, string id, int pageNo, Func<Task<BooruPost>> resolve)
             {
                 ct.ThrowIfCancellationRequested();
                 if (IsLimitReached()) return false;
 
+                string prefix = o.BothSites ? $"  [{siteTag}] #{id}" : $"  {id}";
                 bool slotReserved = false;
                 try
                 {
-                    var (fileUrl, tags) = await resolve();
-                    if (string.IsNullOrEmpty(fileUrl))
-                    {
-                        Interlocked.Increment(ref st.Errors);
-                        job.Log($"  {id} — файл недоступен (удалён или скрыт без авторизации)");
-                    }
-                    else if (IsVideoUrl(fileUrl))
+                    var post = await resolve();
+                    if (post.IsVideo)
                     {
                         Interlocked.Increment(ref st.Skipped);
-                        job.Log($"  {id} — видео, пропуск");
+                        job.Log($"{prefix} — видео, пропуск");
+                    }
+                    else if (string.IsNullOrEmpty(post.FileUrl))
+                    {
+                        Interlocked.Increment(ref st.Hidden);
+                        job.Log($"{prefix} — файл скрыт без авторизации или удалён, пропуск");
                     }
                     else
                     {
-                        string path = new Uri(NormalizeUrl(fileUrl)).AbsolutePath;
+                        string path = new Uri(BooruApi.NormalizeUrl(post.FileUrl)).AbsolutePath;
+                        string ext = Path.GetExtension(path).ToLowerInvariant();
                         string baseName = Path.GetFileNameWithoutExtension(path);
-                        string fileName = baseName + Path.GetExtension(path).ToLowerInvariant();
-                        string imgPath = Path.Combine(o.Folder, fileName);
+                        string fileName = baseName + ext;
 
+                        // 1. Быстрый пропуск по совпадению имени файла на диске
                         if (o.SkipExisting && existingFiles.ContainsKey(fileName))
                         {
                             Interlocked.Increment(ref st.Existing);
-                            job.Log($"  {id} — уже сохранён");
-                        }
-                        else if (!TryReserveSlot())
-                        {
-                            return false;
+                            job.Log($"{prefix} — уже сохранён ({fileName})");
                         }
                         else
                         {
-                            slotReserved = true;
-                            if (!existingFiles.TryAdd(fileName, 0) && o.SkipExisting)
+                            // 2. Предпроверка контрольных сумм ДО скачивания картинки по сети (по MD5 из API/URL и хешу тегов)
+                            var tagSig = dedup != null
+                                ? DatasetDeduplicator.ComputeTagSignatureFromBooruTags(post.Tags, o.MainTag)
+                                : new DatasetDeduplicator.TagSignature("", Array.Empty<uint>());
+
+                            string? preDup = dedup?.CheckDuplicateBeforeDownload(post.Md5, tagSig);
+                            if (preDup != null)
                             {
-                                ReleaseSlot();
-                                slotReserved = false;
-                                Interlocked.Increment(ref st.Existing);
-                                job.Log($"  {id} — уже сохранён");
+                                Interlocked.Increment(ref st.Duplicates);
+                                job.Log($"{prefix} — дубликат до загрузки ({preDup}), пропуск");
+                            }
+                            else if (!TryReserveSlot())
+                            {
+                                return false;
                             }
                             else
                             {
-                                // Прямой стриминг сетевого потока во временный .part-файл без буфера byte[] в LOH
-                                await DownloadImageToFileWithFallbackAsync(fileUrl, imgPath, ct);
-                                int removed = await WriteCaptionAsync(Path.Combine(o.Folder, baseName + ".txt"), tags, o.MainTag);
-                                existingFiles.TryAdd(baseName + ".txt", 0);
-                                Interlocked.Increment(ref st.Saved);
-                                slotReserved = false; // слот успешно превратился в сохранённый файл
-                                job.Log($"  {id} — сохранён" + (removed > 0 ? $" (исключено запрещённых тегов: {removed})" : ""));
+                                slotReserved = true;
+
+                                // Если имя файла занято ДРУГИМ уникальным артом (например, редкое короткое имя на rule34),
+                                // добавляем суффикс сайта и ID, чтобы не затереть чужой файл.
+                                if (!existingFiles.TryAdd(fileName, 0))
+                                {
+                                    if (o.SkipExisting && dedup == null)
+                                    {
+                                        ReleaseSlot();
+                                        slotReserved = false;
+                                        Interlocked.Increment(ref st.Existing);
+                                        job.Log($"{prefix} — уже сохранён");
+                                        return o.Limit == 0 || Volatile.Read(ref st.Saved) < o.Limit;
+                                    }
+                                    baseName = $"{baseName}_{siteTag}_{id}";
+                                    fileName = baseName + ext;
+                                    existingFiles.TryAdd(fileName, 0);
+                                }
+
+                                string imgPath = Path.Combine(o.Folder, fileName);
+                                var (tempPart, actualMd5) = await DownloadImageToTempPartWithMd5Async(
+                                    post.FileUrl, imgPath, o.Rule34CookieHeader, ct);
+
+                                try
+                                {
+                                    // 3. Финальная сверка после загрузки: точный MD5 потока + визуальный dHash + контрольная сумма тегов
+                                    string? postDup = null;
+                                    if (dedup != null)
+                                    {
+                                        ulong? visualHash = await dedup.ComputeVisualDHashAsync(tempPart);
+                                        postDup = dedup.TryRegisterOrFindDuplicate($"{siteTag}#{id}", actualMd5, visualHash, tagSig);
+                                    }
+
+                                    if (postDup != null)
+                                    {
+                                        existingFiles.TryRemove(fileName, out _);
+                                        ReleaseSlot();
+                                        slotReserved = false;
+                                        Interlocked.Increment(ref st.Duplicates);
+                                        job.Log($"{prefix} — дубликат ({postDup}), отброшен");
+                                    }
+                                    else
+                                    {
+                                        File.Move(tempPart, imgPath, overwrite: true);
+                                        int removed = await WriteCaptionAsync(Path.Combine(o.Folder, baseName + ".txt"), post.Tags, o.MainTag);
+                                        existingFiles.TryAdd(baseName + ".txt", 0);
+                                        Interlocked.Increment(ref st.Saved);
+                                        slotReserved = false;
+                                        job.Log($"{prefix} — сохранён" + (removed > 0 ? $" (исключено запрещённых тегов: {removed})" : ""));
+                                    }
+                                }
+                                finally
+                                {
+                                    try { if (File.Exists(tempPart)) File.Delete(tempPart); } catch { }
+                                }
                             }
                         }
                     }
                     Interlocked.Exchange(ref st.ErrorsInRow, 0);
                 }
+                catch (BooruApiException apiEx) when (apiEx.IsAuthError)
+                {
+                    if (slotReserved) ReleaseSlot();
+                    throw;
+                }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     if (slotReserved) ReleaseSlot();
                     Interlocked.Increment(ref st.Errors);
-                    job.Log($"  {id} — ошибка: {DescribeError(ex)}");
+                    job.Log($"{prefix} — ошибка: {DescribeError(ex)}");
                     if (Interlocked.Increment(ref st.ErrorsInRow) >= 10)
-                        throw new InvalidOperationException("10 ошибок подряд — проверьте соединение с сайтом и папку сохранения");
+                        throw new InvalidOperationException($"10 ошибок подряд ({DescribeError(ex)})");
                 }
 
                 int savedNow = Volatile.Read(ref st.Saved);
-                job.Report(savedNow, o.Limit, $"стр. {pageNo} · сохранено {savedNow}" +
-                                              (o.Limit > 0 ? $" из {o.Limit}" : ""));
+                int dupNow = Volatile.Read(ref st.Duplicates);
+                string dupText = dupNow > 0 ? $" · дубликатов {dupNow}" : "";
+                job.Report(savedNow, o.Limit, $"сохранено {savedNow}" +
+                                              (o.Limit > 0 ? $" из {o.Limit}" : "") + dupText);
                 return o.Limit == 0 || savedNow < o.Limit;
             }
 
-            if (o.Search.Site == "e621") await RunE621SaverAsync(o, job, st, ProcessPostAsync);
-            else await RunRule34SaverAsync(o, job, st, ProcessPostAsync);
+            if (o.BothSites)
+            {
+                var e6Opt = o with { Search = new SearchInfo("e621", o.Search.Tags, 1), FromCurrent = false };
+                var r34Opt = o with { Search = new SearchInfo("rule34", o.Search.Tags, 0), FromCurrent = false };
+
+                Exception? e6Err = null, r34Err = null;
+
+                var e6Task = Task.Run(async () =>
+                {
+                    try { await RunE621SaverAsync(e6Opt, job, st, (id, p, res) => ProcessPostAsync("e621", id, p, res)); }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        e6Err = ex;
+                        job.Log($"[e621] Остановлен из-за ошибки: {DescribeError(ex)}");
+                    }
+                }, ct);
+
+                var r34Task = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (BooruApi.HasRule34Credentials(r34Opt.Rule34UserId, r34Opt.Rule34ApiKey))
+                            await RunRule34ApiSaverAsync(r34Opt, job, st, (id, p, res) => ProcessPostAsync("rule34", id, p, res));
+                        else
+                            await RunRule34BrowserSaverAsync(r34Opt, job, st, (id, p, res) => ProcessPostAsync("rule34", id, p, res));
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        r34Err = ex;
+                        job.Log($"[rule34] Остановлен из-за ошибки: {DescribeError(ex)}");
+                    }
+                }, ct);
+
+                await Task.WhenAll(e6Task, r34Task);
+
+                // Если упали оба источника и ничего не сохранилось — пробрасываем ошибку наверх
+                if (e6Err != null && r34Err != null && st.Saved == 0)
+                    throw new AggregateException(e6Err, r34Err);
+            }
+            else if (o.Search.Site == "e621")
+            {
+                await RunE621SaverAsync(o, job, st, (id, p, res) => ProcessPostAsync("e621", id, p, res));
+            }
+            else if (BooruApi.HasRule34Credentials(o.Rule34UserId, o.Rule34ApiKey))
+            {
+                await RunRule34ApiSaverAsync(o, job, st, (id, p, res) => ProcessPostAsync("rule34", id, p, res));
+            }
+            else
+            {
+                await RunRule34BrowserSaverAsync(o, job, st, (id, p, res) => ProcessPostAsync("rule34", id, p, res));
+            }
         }
 
-        private delegate Task<bool> PostHandler(string id, int pageNo, Func<Task<(string? Url, string Tags)>> resolve);
+        private delegate Task<bool> PostHandler(string id, int pageNo, Func<Task<BooruPost>> resolve);
 
+        private async Task DownloadBatchParallelAsync(
+            IReadOnlyList<BooruPost> posts,
+            int currentPage,
+            SaverOptions o,
+            SaverStats st,
+            PostHandler handle,
+            CancellationToken ct)
+        {
+            using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var parallelOpts = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = CdnParallelism,
+                CancellationToken = pageCts.Token
+            };
+
+            try
+            {
+                await Parallel.ForEachAsync(posts, parallelOpts, async (item, _) =>
+                {
+                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                    {
+                        await pageCts.CancelAsync();
+                        return;
+                    }
+
+                    bool more = await handle(item.Id.ToString(), currentPage, () => Task.FromResult(item));
+                    if (!more) await pageCts.CancelAsync();
+                });
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Достигнут лимит o.Limit внутри текущей пачки
+            }
+
+            _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
+        }
+
+        // ── e621: актуальный JSON API (массив постов) + параллельное скачивание с static1.e621.net ──
         private async Task RunE621SaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
         {
             var ct = job.Token;
+            string pfx = o.BothSites ? "[e621] " : "";
             bool numeric = o.Search.Tags.Contains("order:", StringComparison.OrdinalIgnoreCase);
             int pageNo = o.FromCurrent ? o.Search.Start : 1;
             string pageParam = pageNo.ToString();
@@ -510,143 +784,185 @@ namespace ArtFinder
 
             while (true)
             {
-                if (!first) await Task.Delay(700, ct); // лимит API e621: не чаще ~2 запросов в секунду
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                if (!first) await Task.Delay(1050, ct);
                 first = false;
+
                 string url = $"https://e621.net/posts.json?limit={limit}&page={pageParam}&tags={Uri.EscapeDataString(o.Search.Tags)}";
-                job.Log($"Страница {pageNo}…");
-                var (status, json) = await FetchE621JsonAsync(url, ct);
-                if (json == null) throw new HttpRequestException($"e621 API: {status}");
+                job.Log($"{pfx}Страница {pageNo}…");
+                string json = await FetchE621JsonAsync(url, ct);
 
-                var pagePosts = new List<(long Id, string? FileUrl, string Tags)>();
-                long minId = long.MaxValue;
-                using (var doc = JsonDocument.Parse(json))
+                var pagePosts = BooruApi.ParseE621PostList(json);
+                if (pagePosts.Count == 0)
                 {
-                    var posts = doc.RootElement.GetProperty("posts");
-                    if (posts.GetArrayLength() == 0)
-                    {
-                        job.Log("Больше постов нет — поиск пройден до конца.");
-                        return;
-                    }
-
-                    foreach (var p in posts.EnumerateArray())
-                    {
-                        long id = p.GetProperty("id").GetInt64();
-                        minId = Math.Min(minId, id);
-                        pagePosts.Add((id, E621FileUrl(p), E621Tags(p)));
-                    }
+                    job.Log($"{pfx}Больше постов нет — поиск пройден до конца.");
+                    return;
                 }
 
-                // Скачиваем сами файлы с CDN параллельно в 4 потока, сохраняя паузу между запросами к API
-                using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var parallelOpts = new ParallelOptions
-                {
-                    MaxDegreeOfParallelism = E621CdnParallelism,
-                    CancellationToken = pageCts.Token
-                };
-
-                int currentPage = pageNo;
-                try
-                {
-                    await Parallel.ForEachAsync(pagePosts, parallelOpts, async (item, loopCt) =>
-                    {
-                        if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
-                        {
-                            await pageCts.CancelAsync();
-                            return;
-                        }
-
-                        bool more = await handle(item.Id.ToString(), currentPage,
-                            () => Task.FromResult((item.FileUrl, item.Tags)));
-                        if (!more) await pageCts.CancelAsync();
-                    });
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                {
-                    // Достигнут лимит o.Limit внутри страницы
-                }
-
-                _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
+                long minId = pagePosts.Min(p => p.Id);
+                await DownloadBatchParallelAsync(pagePosts, pageNo, o, st, handle, ct);
 
                 if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
                 {
-                    job.Log("Достигнуто ограничение «Не больше».");
+                    job.Log($"{pfx}Достигнуто ограничение «Не больше».");
                     return;
                 }
 
                 pageNo++;
                 if (numeric)
                 {
-                    if (pageNo > 750) { job.Log("e621 не отдаёт страницы дальше 750-й."); return; }
+                    if (pageNo > 750) { job.Log($"{pfx}e621 не отдаёт страницы дальше 750-й."); return; }
                     pageParam = pageNo.ToString();
                 }
                 else
                 {
+                    if (minId <= 0) return;
                     pageParam = "b" + minId;
                     limit = 320;
                 }
             }
         }
 
-        // ── Прямой фоновый парсер rule34 (с cookies из браузера) + резерв через WebView2 ──
-        private static readonly Regex R34ThumbLinkRegex = new(
-            @"<a\b[^>]*\bhref\s*=\s*[""']([^""']*?\bs=view\b[^""']*)[""']",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private static readonly Regex R34OriginalAnchorRegex = new(
-            @"<a\b[^>]*\bhref\s*=\s*[""']([^""']+)[""'][^>]*>\s*Original\b[^<]*</a>",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private static readonly Regex R34MainImgTagRegex = new(
-            @"<img\b[^>]*\bid\s*=\s*[""']image[""'][^>]*>",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private static readonly Regex R34SrcAttrRegex = new(
-            @"\bsrc\s*=\s*[""']([^""']+)[""']",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private static readonly Regex R34TextareaTagsRegex = new(
-            @"<textarea\b[^>]*(?:\bid\s*=\s*[""']tags[""']|\bname\s*=\s*[""']tags[""'])[^>]*>([\s\S]*?)</textarea>",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private static readonly Regex R34SidebarTagHrefRegex = new(
-            @"<li\b[^>]*\bclass\s*=\s*[""'][^""']*\btag-type-[^""']*[""'][^>]*>[\s\S]*?<a\b[^>]*\bhref\s*=\s*[""']([^""']*?\btags=[^""']+)[""']",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-        private async Task RunRule34SaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
+        // ── rule34 (С КЛЮЧАМИ): официальный JSON API api.rule34.xxx + параллельная закачка ──
+        private async Task RunRule34ApiSaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
         {
             var ct = job.Token;
-            int pid = o.FromCurrent ? o.Search.Start : 0;
-            string tags = o.Search.Tags.Length > 0 ? o.Search.Tags : "all";
+            string pfx = o.BothSites ? "[rule34] " : "";
+            int startOffset = o.FromCurrent ? o.Search.Start : 0;
+            int batchSize = startOffset > 0 ? Rule34PageSize : 100;
+            int apiPage = startOffset > 0 ? startOffset / Rule34PageSize : 0;
+            bool first = true;
 
             while (true)
             {
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                if (!first) await Task.Delay(500, ct);
+                first = false;
+
+                int displayPageNo = apiPage + 1;
+                job.Log($"{pfx}Страница API {displayPageNo}…");
+
+                string apiUrl = BooruApi.BuildRule34ListApiUrl(o.Search.Tags, apiPage, batchSize, o.Rule34UserId, o.Rule34ApiKey);
+                var pagePosts = await FetchRule34ApiPostsAsync(apiUrl, ct);
+                if (pagePosts.Count == 0)
+                {
+                    job.Log($"{pfx}Больше постов нет — поиск пройден до конца.");
+                    return;
+                }
+
+                await DownloadBatchParallelAsync(pagePosts, displayPageNo, o, st, handle, ct);
+
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                {
+                    job.Log($"{pfx}Достигнуто ограничение «Не больше».");
+                    return;
+                }
+
+                if (pagePosts.Count < batchSize)
+                {
+                    job.Log($"{pfx}Это была последняя страница.");
+                    return;
+                }
+                apiPage++;
+            }
+        }
+
+        // ── rule34 (БЕЗ КЛЮЧЕЙ): чтение через сессию браузера + скачивание картинок с резервом через Chromium CDP ──
+        private async Task RunRule34BrowserSaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
+        {
+            var ct = job.Token;
+            string pfx = o.BothSites ? "[rule34] " : "";
+            int pid = o.FromCurrent ? o.Search.Start : 0;
+            string tags = o.Search.Tags.Length > 0 ? o.Search.Tags : "all";
+            bool forceWebView = false;
+
+            while (true)
+            {
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
                 int pageNo = pid / Rule34PageSize + 1;
-                job.Log($"Страница {pageNo}…");
+                job.Log($"{pfx}Страница {pageNo}…");
                 string listUrl = $"https://rule34.xxx/index.php?page=post&s=list&tags={Uri.EscapeDataString(tags)}&pid={pid}";
-                var ids = await FetchRule34ListAsync(listUrl, o.Rule34CookieHeader, ct);
+
+                List<string> ids;
+                if (!forceWebView)
+                {
+                    var (directIds, blocked) = await TryFetchRule34ListDirectAsync(listUrl, o.Rule34CookieHeader, ct);
+                    if (!blocked && directIds != null)
+                    {
+                        ids = directIds;
+                    }
+                    else
+                    {
+                        forceWebView = true;
+                        ids = await Dispatcher.InvokeAsync(() => Rule34ListViaWebViewAsync(listUrl)).Task.Unwrap();
+                    }
+                }
+                else
+                {
+                    ids = await Dispatcher.InvokeAsync(() => Rule34ListViaWebViewAsync(listUrl)).Task.Unwrap();
+                }
+
                 ct.ThrowIfCancellationRequested();
-                if (ids.Count == 0) { job.Log("Больше постов нет — поиск пройден до конца."); return; }
+                if (ids.Count == 0)
+                {
+                    job.Log($"{pfx}Больше постов нет — поиск пройден до конца.");
+                    return;
+                }
 
                 foreach (var id in ids)
                 {
+                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+
                     bool more = await handle(id, pageNo, async () =>
                     {
                         await Task.Delay(200, ct);
                         string postUrl = $"https://rule34.xxx/index.php?page=post&s=view&id={id}";
-                        var (img, tagStr) = await FetchRule34PostAsync(postUrl, o.Rule34CookieHeader, ct);
-                        return (img, Rule34Tags(tagStr));
+                        string? img = null;
+                        string tagStr = "";
+
+                        if (!forceWebView)
+                        {
+                            var (directPost, blocked) = await TryFetchRule34PostDirectAsync(postUrl, o.Rule34CookieHeader, ct);
+                            if (!blocked && !string.IsNullOrEmpty(directPost.Img))
+                            {
+                                (img, tagStr) = directPost;
+                            }
+                            else if (blocked)
+                            {
+                                forceWebView = true;
+                            }
+                        }
+
+                        if (string.IsNullOrEmpty(img))
+                        {
+                            (img, tagStr) = await Dispatcher.InvokeAsync(() => Rule34PostViaWebViewAsync(postUrl)).Task.Unwrap();
+                        }
+
+                        long numId = long.TryParse(id, out var parsedId) ? parsedId : 0;
+                        bool isVid = BooruApi.IsVideoUrl(img);
+                        string? md5 = BooruApi.TryExtractMd5FromUrl(img);
+                        return new BooruPost(numId, img, BooruApi.FormatSpaceSeparatedTags(tagStr), isVid, string.IsNullOrEmpty(img) && !isVid, md5);
                     });
+
                     _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
-                    if (!more) { job.Log("Достигнуто ограничение «Не больше»."); return; }
+                    if (!more)
+                    {
+                        job.Log($"{pfx}Достигнуто ограничение «Не больше».");
+                        return;
+                    }
                 }
 
-                if (ids.Count < Rule34PageSize) { job.Log("Это была последняя страница."); return; }
+                if (ids.Count < Rule34PageSize)
+                {
+                    job.Log($"{pfx}Это была последняя страница.");
+                    return;
+                }
                 pid += Rule34PageSize;
                 await Task.Delay(350, ct);
             }
         }
 
-        private async Task<string?> TryFetchRule34HtmlAsync(string url, string? cookieHeader, CancellationToken ct)
+        private async Task<(string? Html, bool Blocked)> TryFetchRule34HtmlAsync(string url, string? cookieHeader, CancellationToken ct)
         {
             try
             {
@@ -654,117 +970,48 @@ namespace ArtFinder
                 {
                     var req = new HttpRequestMessage(HttpMethod.Get, url);
                     req.Headers.Referrer = new Uri("https://rule34.xxx/");
-                    req.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+                    req.Headers.TryAddWithoutValidation("User-Agent", _webViewUserAgent);
                     if (!string.IsNullOrEmpty(cookieHeader))
                         req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
                     return req;
                 }, ct);
 
-                if (!resp.IsSuccessStatusCode) return null;
-                return await resp.Content.ReadAsStringAsync(ct);
+                if (resp.StatusCode == HttpStatusCode.Forbidden)
+                    return (null, Blocked: true);
+                if (!resp.IsSuccessStatusCode)
+                    return (null, Blocked: false);
+
+                string html = await resp.Content.ReadAsStringAsync(ct);
+                if (BooruApi.IsAntiBotChallengeHtml(html))
+                    return (null, Blocked: true);
+
+                return (html, Blocked: false);
             }
             catch (HttpRequestException)
             {
-                return null;
+                return (null, Blocked: false);
             }
         }
 
-        private async Task<List<string>> FetchRule34ListAsync(string url, string? cookieHeader, CancellationToken ct)
+        private async Task<(List<string>? Ids, bool Blocked)> TryFetchRule34ListDirectAsync(string url, string? cookieHeader, CancellationToken ct)
         {
-            string? html = await TryFetchRule34HtmlAsync(url, cookieHeader, ct);
-            if (!string.IsNullOrEmpty(html))
-            {
-                var ids = ParseRule34ListHtml(html);
-                if (ids.Count > 0 || !html.Contains("Just a moment...", StringComparison.OrdinalIgnoreCase))
-                    return ids;
-            }
-
-            return await Dispatcher.InvokeAsync(() => Rule34ListViaWebViewAsync(url)).Task.Unwrap();
+            var (html, blocked) = await TryFetchRule34HtmlAsync(url, cookieHeader, ct);
+            if (blocked || string.IsNullOrEmpty(html)) return (null, blocked);
+            return (BooruApi.ParseRule34ListHtml(html), false);
         }
 
-        private async Task<(string? Img, string Tags)> FetchRule34PostAsync(string url, string? cookieHeader, CancellationToken ct)
+        private async Task<((string? Img, string Tags) Post, bool Blocked)> TryFetchRule34PostDirectAsync(string url, string? cookieHeader, CancellationToken ct)
         {
-            string? html = await TryFetchRule34HtmlAsync(url, cookieHeader, ct);
-            if (!string.IsNullOrEmpty(html))
-            {
-                var parsed = ParseRule34PostHtml(html, url);
-                if (!string.IsNullOrEmpty(parsed.Img))
-                    return parsed;
-            }
-
-            return await Dispatcher.InvokeAsync(() => Rule34PostViaWebViewAsync(url)).Task.Unwrap();
-        }
-
-        private static List<string> ParseRule34ListHtml(string html)
-        {
-            var ids = new List<string>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (Match m in R34ThumbLinkRegex.Matches(html))
-            {
-                string href = WebUtility.HtmlDecode(m.Groups[1].Value);
-                var idMatch = Rule34IdRegex.Match(href);
-                if (idMatch.Success && seen.Add(idMatch.Groups[1].Value))
-                    ids.Add(idMatch.Groups[1].Value);
-            }
-            return ids;
-        }
-
-        private static (string? Img, string Tags) ParseRule34PostHtml(string html, string baseUrl)
-        {
-            var baseUri = new Uri(baseUrl);
-            string? Resolve(string raw)
-            {
-                string decoded = WebUtility.HtmlDecode(raw).Trim();
-                return Uri.TryCreate(baseUri, decoded, out var abs) ? abs.AbsoluteUri : null;
-            }
-
-            string? imgUrl = null;
-            var origMatch = R34OriginalAnchorRegex.Match(html);
-            if (origMatch.Success)
-            {
-                imgUrl = Resolve(origMatch.Groups[1].Value);
-            }
-            if (string.IsNullOrEmpty(imgUrl))
-            {
-                var imgTag = R34MainImgTagRegex.Match(html);
-                if (imgTag.Success)
-                {
-                    var src = R34SrcAttrRegex.Match(imgTag.Value);
-                    if (src.Success) imgUrl = Resolve(src.Groups[1].Value);
-                }
-            }
-
-            string tags = "";
-            var taMatch = R34TextareaTagsRegex.Match(html);
-            if (taMatch.Success)
-            {
-                tags = WebUtility.HtmlDecode(taMatch.Groups[1].Value).Trim();
-            }
-            if (string.IsNullOrEmpty(tags))
-            {
-                var list = new List<string>();
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (Match m in R34SidebarTagHrefRegex.Matches(html))
-                {
-                    string href = WebUtility.HtmlDecode(m.Groups[1].Value);
-                    if (!Uri.TryCreate(baseUri, href, out var u)) continue;
-                    var q = HttpUtility.ParseQueryString(u.Query);
-                    if (q["s"] != "list") continue;
-                    string? tg = q["tags"];
-                    if (!string.IsNullOrEmpty(tg) && tg != "all" && tg != "video" && seen.Add(tg))
-                        list.Add(tg);
-                }
-                tags = string.Join(' ', list);
-            }
-
-            return (imgUrl, tags);
+            var (html, blocked) = await TryFetchRule34HtmlAsync(url, cookieHeader, ct);
+            if (blocked || string.IsNullOrEmpty(html)) return ((null, ""), blocked);
+            return (BooruApi.ParseRule34PostHtml(html, url), false);
         }
 
         private void EnsureRule34Page()
         {
             if (SiteOf(WebView.Source?.ToString() ?? "") != "rule34")
                 throw new InvalidOperationException(
-                    "прямой запрос к rule34 заблокирован защитой сайта, а браузер слева ушёл с rule34.xxx");
+                    "без API-ключей скачивание с rule34 идёт через вкладку браузера — оставьте слева открытым rule34.xxx или укажите User ID и API Key в «⚙ API»");
         }
 
         private async Task<List<string>> Rule34ListViaWebViewAsync(string url)
@@ -774,7 +1021,9 @@ namespace ArtFinder
                 $"const url = {JsonSerializer.Serialize(url)};" +
                 "const r = await fetch(url, { credentials: 'include' });" +
                 "if (!r.ok) throw new Error('страница поиска: HTTP ' + r.status);" +
-                "const doc = new DOMParser().parseFromString(await r.text(), 'text/html');" +
+                "const html = await r.text();" +
+                "if (html.indexOf('Rule34.xxx CAPTCHA') !== -1) throw new Error('сайт запросил проверку в браузере (пройдите её во вкладке слева или укажите ключи в «⚙ API»)');" +
+                "const doc = new DOMParser().parseFromString(html, 'text/html');" +
                 "const ids = [], seen = {};" +
                 "doc.querySelectorAll('.thumb a[href*=\"s=view\"], a[id^=\"p\"][href*=\"s=view\"]').forEach(a => {" +
                 "  const m = /[?&]id=(\\d+)/.exec(a.getAttribute('href') || '');" +
@@ -792,7 +1041,9 @@ namespace ArtFinder
                 $"const url = {JsonSerializer.Serialize(url)};" +
                 "const r = await fetch(url, { credentials: 'include' });" +
                 "if (!r.ok) throw new Error('страница поста: HTTP ' + r.status);" +
-                "const doc = new DOMParser().parseFromString(await r.text(), 'text/html');" +
+                "const html = await r.text();" +
+                "if (html.indexOf('Rule34.xxx CAPTCHA') !== -1) throw new Error('сайт запросил проверку в браузере (пройдите её во вкладке слева или укажите ключи в «⚙ API»)');" +
+                "const doc = new DOMParser().parseFromString(html, 'text/html');" +
                 "return r34Extract(doc, url); })()";
             var v = await EvaluateInPageAsync(script);
             string img = v.TryGetProperty("img", out var i) ? i.GetString() ?? "" : "";
@@ -807,6 +1058,8 @@ namespace ArtFinder
 
         private object CaptureToolSettings() => new
         {
+            saverBothSites = ChkSaverBothSites.IsChecked == true,
+            saverDedup = ChkSaverDedup.IsChecked == true,
             saverFromCurrent = ChkSaverFromCurrent.IsChecked == true,
             saverSkipExisting = ChkSaverSkipExisting.IsChecked == true,
             saverLimit = TxtSaverLimit.Text.Trim(),
@@ -822,6 +1075,8 @@ namespace ArtFinder
                 ? v.GetBoolean() : null;
             string? S(string k) => t.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
+            ChkSaverBothSites.IsChecked = B("saverBothSites") ?? false;
+            ChkSaverDedup.IsChecked = B("saverDedup") ?? true;
             ChkSaverFromCurrent.IsChecked = B("saverFromCurrent") ?? true;
             ChkSaverSkipExisting.IsChecked = B("saverSkipExisting") ?? true;
             TxtSaverLimit.Text = S("saverLimit") ?? "";

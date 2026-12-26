@@ -1,7 +1,7 @@
 <Window x:Class="ArtFinder.ApiSettingsWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Настройки API" Width="440" SizeToContent="Height"
+        Title="Настройки API" Width="480" SizeToContent="Height"
         Background="{StaticResource BgPanel}"
         Foreground="{StaticResource TextPrimary}"
         ResizeMode="NoResize"
@@ -14,40 +14,76 @@
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="14"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="10"/>
+            <RowDefinition Height="14"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="12"/>
             <RowDefinition Height="Auto"/>
-            <RowDefinition Height="18"/>
+            <RowDefinition Height="16"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <TextBlock Grid.Row="0" Text="Настройки авторизации" FontSize="14" FontWeight="SemiBold"
+        <TextBlock Grid.Row="0" Text="Настройки авторизации по API-ключам" FontSize="14" FontWeight="SemiBold"
                    Foreground="{StaticResource TextPrimary}"/>
 
-        <!-- e621 -->
-        <StackPanel Grid.Row="2">
-            <Label Content="e621.net — Логин" Target="{Binding ElementName=TxtE621Login}"/>
-            <TextBox x:Name="TxtE621Login"/>
-        </StackPanel>
-        <StackPanel Grid.Row="4">
-            <Label Content="e621.net — API Key" Target="{Binding ElementName=PwdE621Key}"/>
-            <PasswordBox x:Name="PwdE621Key"/>
-            <TextBlock Margin="0,5,0,0" TextWrapping="Wrap" FontSize="11"
-                       Foreground="{StaticResource TextMuted}"
-                       Text="Ключ создаётся на e621.net: Account → Manage API Access."/>
-        </StackPanel>
+        <!-- ══════════ e621.net ══════════ -->
+        <Border Grid.Row="2" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderColor}"
+                BorderThickness="1" CornerRadius="6" Padding="12,10">
+            <StackPanel>
+                <Grid Margin="0,0,0,8">
+                    <TextBlock Text="e621.net" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                    <Button x:Name="BtnTestE621" Content="Проверить" Style="{StaticResource BaseBtn}"
+                            HorizontalAlignment="Right" Height="26" Padding="10,2" FontSize="11"
+                            Click="BtnTestE621_Click"/>
+                </Grid>
 
-        <!-- rule34 данные берутся со страницы поста — ключи не нужны -->
-        <TextBlock Grid.Row="6" TextWrapping="Wrap" FontSize="11"
-                   Foreground="{StaticResource TextMuted}"
-                   Text="rule34.xxx: авторизация не требуется — арт и теги читаются прямо со страницы поста."/>
+                <Label Content="Логин (Username)" Target="{Binding ElementName=TxtE621Login}"/>
+                <TextBox x:Name="TxtE621Login" Margin="0,0,0,8" Tag="ваш логин на e621.net"/>
+
+                <Label Content="API Key" Target="{Binding ElementName=PwdE621Key}"/>
+                <PasswordBox x:Name="PwdE621Key"/>
+
+                <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" FontSize="11"
+                           Foreground="{StaticResource TextMuted}"
+                           Text="e621.net → Account → Manage API Access. Оставьте оба поля пустыми для анонимного режима (доступны публичные посты)."/>
+            </StackPanel>
+        </Border>
+
+        <!-- ══════════ rule34.xxx ══════════ -->
+        <Border Grid.Row="4" Background="{StaticResource BgCard}" BorderBrush="{StaticResource BorderColor}"
+                BorderThickness="1" CornerRadius="6" Padding="12,10">
+            <StackPanel>
+                <Grid Margin="0,0,0,8">
+                    <TextBlock Text="rule34.xxx (api.rule34.xxx)" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimary}" VerticalAlignment="Center"/>
+                    <Button x:Name="BtnTestR34" Content="Проверить" Style="{StaticResource BaseBtn}"
+                            HorizontalAlignment="Right" Height="26" Padding="10,2" FontSize="11"
+                            Click="BtnTestR34_Click"/>
+                </Grid>
+
+                <Label Content="User ID" Target="{Binding ElementName=TxtR34UserId}"/>
+                <TextBox x:Name="TxtR34UserId" Margin="0,0,0,8"
+                         Tag="числовой ID или строка &amp;api_key=…&amp;user_id=…"
+                         TextChanged="TxtR34UserId_TextChanged"/>
+
+                <Label Content="API Key" Target="{Binding ElementName=PwdR34Key}"/>
+                <PasswordBox x:Name="PwdR34Key" PasswordChanged="PwdR34Key_PasswordChanged"/>
+
+                <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" FontSize="11"
+                           Foreground="{StaticResource TextMuted}"
+                           Text="rule34.xxx → Account → Options → API Access Credentials. С ключами загрузка и «Скачать всё» работают напрямую через api.rule34.xxx; без ключей — через открытый браузер."/>
+            </StackPanel>
+        </Border>
+
+        <!-- Статус проверки / валидации -->
+        <TextBlock x:Name="TxtVerifyStatus" Grid.Row="6" TextWrapping="Wrap" FontSize="12"
+                   Foreground="{StaticResource TextMuted}" Visibility="Collapsed"/>
 
         <!-- Кнопки -->
         <StackPanel Grid.Row="8" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button Content="Отмена" Style="{StaticResource BaseBtn}" MinWidth="80"
+            <Button Content="Отмена" Style="{StaticResource BaseBtn}" MinWidth="85"
                     Margin="0,0,8,0" Click="BtnCancel_Click" IsCancel="True"/>
-            <Button Content="Сохранить" Style="{StaticResource BlueBtn}" MinWidth="100"
+            <Button Content="Сохранить" Style="{StaticResource BlueBtn}" MinWidth="105"
                     Click="BtnSave_Click" IsDefault="True"/>
         </StackPanel>
     </Grid>
