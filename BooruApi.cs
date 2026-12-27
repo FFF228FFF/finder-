@@ -37,7 +37,7 @@ namespace ArtFinder
     /// </summary>
     internal static class BooruApi
     {
-        public const string AppVersion = "3.3";
+        public const string AppVersion = "3.3.1";
 
         public static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".webm", ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".swf", ".flv" };

@@ -60,6 +60,9 @@ namespace ArtFinder
             UpdateSaverSearch(WebView?.Source?.ToString() ?? "");
         }
 
+        private void DigitsOnly_PreviewTextInput(object s, TextCompositionEventArgs e) =>
+            e.Handled = !e.Text.All(char.IsAsciiDigit);
+
         // ════════════════════════════════════════════════
         //  ФОНОВЫЕ ЗАДАЧИ
         // ════════════════════════════════════════════════
@@ -488,6 +491,7 @@ namespace ArtFinder
             bool DedupByContentAndTags,
             bool FromCurrent,
             bool SkipExisting,
+            int Limit,
             SaverPostFilterOptions PostFilter,
             LoraFilterOptions LoraFilter,
             string Folder,
@@ -500,6 +504,7 @@ namespace ArtFinder
         private sealed class SaverStats
         {
             public int Saved, Duplicates, Skipped, FilteredOut, Hidden, Existing, Errors;
+            public int ReservedSlots;
         }
 
         internal static SearchInfo? ParseSearch(string url)
@@ -660,6 +665,8 @@ namespace ArtFinder
                 return;
             }
 
+            int limit = int.TryParse(TxtSaverLimit.Text, out var l) && l > 0 ? l : 0;
+
             string mirrorSuffix = DatasetMirror.IsValidSuffix(TxtMirrorSuffix.Text.Trim())
                 ? TxtMirrorSuffix.Text.Trim()
                 : DatasetMirror.DefaultSuffix;
@@ -688,6 +695,7 @@ namespace ArtFinder
                     ChkSaverDedup.IsChecked == true,
                     ChkSaverFromCurrent.IsChecked == true && !bothSites,
                     ChkSaverSkipExisting.IsChecked == true,
+                    limit,
                     postFilter,
                     loraFilter,
                     _savePath,
@@ -732,7 +740,8 @@ namespace ArtFinder
         {
             var ct = job.Token;
             string sitesDesc = o.BothSites ? "e621.net + rule34.xxx (параллельно)" : o.Search.Site;
-            job.Log($"Источник: {sitesDesc}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»");
+            job.Log($"Источник: {sitesDesc}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»" +
+                    (o.Limit > 0 ? $", количество: {o.Limit}" : " (все доступные)"));
             job.Log($"Папка: {o.Folder}");
 
             Directory.CreateDirectory(o.Folder);
@@ -751,20 +760,41 @@ namespace ArtFinder
 
             if (dedup != null)
             {
-                job.Report(0, 0, "расчёт контрольных сумм датасета…");
+                job.Report(0, o.Limit, "расчёт контрольных сумм датасета…");
                 int indexed = await Task.Run(() =>
                     dedup.IndexExistingFolder(o.Folder, o.MainTag, o.MirrorSuffix, ct), ct);
                 if (indexed > 0)
                     job.Log($"Индекс дедупликации: проиндексировано {indexed} существующих артов в папке (хеши картинок + тегов).");
             }
 
-            job.Report(0, 0, "получаю список…");
+            job.Report(0, o.Limit, "получаю список…");
 
-            async Task ProcessPostAsync(string siteTag, string id, int pageNo, Func<Task<BooruPost>> resolve)
+            bool TryReserveSlot()
+            {
+                if (o.Limit <= 0) return true;
+                while (true)
+                {
+                    int cur = Volatile.Read(ref st.ReservedSlots);
+                    if (cur >= o.Limit) return false;
+                    if (Interlocked.CompareExchange(ref st.ReservedSlots, cur + 1, cur) == cur)
+                        return true;
+                }
+            }
+
+            void ReleaseSlot()
+            {
+                if (o.Limit > 0) Interlocked.Decrement(ref st.ReservedSlots);
+            }
+
+            bool IsLimitReached() => o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit;
+
+            async Task<bool> ProcessPostAsync(string siteTag, string id, int pageNo, Func<Task<BooruPost>> resolve)
             {
                 ct.ThrowIfCancellationRequested();
+                if (IsLimitReached()) return false;
 
                 string prefix = o.BothSites ? $"  [{siteTag}] #{id}" : $"  {id}";
+                bool slotReserved = false;
                 try
                 {
                     var post = await resolve();
@@ -819,16 +849,24 @@ namespace ArtFinder
                                     Interlocked.Increment(ref st.Duplicates);
                                     job.Log($"{prefix} — дубликат до загрузки ({preDup}), пропуск");
                                 }
+                                else if (!TryReserveSlot())
+                                {
+                                    return false;
+                                }
                                 else
                                 {
+                                    slotReserved = true;
+
                                     // Если имя файла занято ДРУГИМ уникальным артом, добавляем суффикс сайта и ID, чтобы не затереть чужой файл
                                     if (!existingFiles.TryAdd(fileName, 0))
                                     {
                                         if (o.SkipExisting && dedup == null)
                                         {
+                                            ReleaseSlot();
+                                            slotReserved = false;
                                             Interlocked.Increment(ref st.Existing);
                                             job.Log($"{prefix} — уже сохранён");
-                                            return;
+                                            return o.Limit == 0 || Volatile.Read(ref st.Saved) < o.Limit;
                                         }
                                         baseName = $"{baseName}_{siteTag}_{id}";
                                         fileName = baseName + ext;
@@ -852,6 +890,8 @@ namespace ArtFinder
                                         if (postDup != null)
                                         {
                                             existingFiles.TryRemove(fileName, out _);
+                                            ReleaseSlot();
+                                            slotReserved = false;
                                             Interlocked.Increment(ref st.Duplicates);
                                             job.Log($"{prefix} — дубликат ({postDup}), отброшен");
                                         }
@@ -863,6 +903,7 @@ namespace ArtFinder
                                                 post.Tags, o.MainTag, o.LoraFilter, post.TagCategories);
                                             existingFiles.TryAdd(baseName + ".txt", 0);
                                             Interlocked.Increment(ref st.Saved);
+                                            slotReserved = false;
                                             job.Log($"{prefix} — сохранён" + (removed > 0 ? $" (очищено мусорных тегов: {removed})" : ""));
                                         }
                                     }
@@ -877,10 +918,12 @@ namespace ArtFinder
                 }
                 catch (BooruApiException apiEx) when (apiEx.IsAuthError)
                 {
+                    if (slotReserved) ReleaseSlot();
                     throw;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
+                    if (slotReserved) ReleaseSlot();
                     Interlocked.Increment(ref st.Errors);
                     job.Log($"{prefix} — ошибка: {DescribeError(ex)}");
                 }
@@ -888,7 +931,9 @@ namespace ArtFinder
                 int savedNow = Volatile.Read(ref st.Saved);
                 int dupNow = Volatile.Read(ref st.Duplicates);
                 string dupText = dupNow > 0 ? $" · дубликатов {dupNow}" : "";
-                job.Report(savedNow, 0, $"сохранено {savedNow}{dupText}");
+                job.Report(savedNow, o.Limit, $"сохранено {savedNow}" +
+                                              (o.Limit > 0 ? $" из {o.Limit}" : "") + dupText);
+                return o.Limit == 0 || savedNow < o.Limit;
             }
 
             if (o.BothSites)
@@ -945,25 +990,41 @@ namespace ArtFinder
             }
         }
 
-        private delegate Task PostHandler(string id, int pageNo, Func<Task<BooruPost>> resolve);
+        private delegate Task<bool> PostHandler(string id, int pageNo, Func<Task<BooruPost>> resolve);
 
         private async Task DownloadBatchParallelAsync(
             IReadOnlyList<BooruPost> posts,
             int currentPage,
+            SaverOptions o,
             SaverStats st,
             PostHandler handle,
             CancellationToken ct)
         {
+            using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var parallelOpts = new ParallelOptions
             {
                 MaxDegreeOfParallelism = CdnParallelism,
-                CancellationToken = ct
+                CancellationToken = pageCts.Token
             };
 
-            await Parallel.ForEachAsync(posts, parallelOpts, async (item, _) =>
+            try
             {
-                await handle(item.Id.ToString(), currentPage, () => Task.FromResult(item));
-            });
+                await Parallel.ForEachAsync(posts, parallelOpts, async (item, _) =>
+                {
+                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                    {
+                        await pageCts.CancelAsync();
+                        return;
+                    }
+
+                    bool more = await handle(item.Id.ToString(), currentPage, () => Task.FromResult(item));
+                    if (!more) await pageCts.CancelAsync();
+                });
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                // Достигнуто запрошенное пользователем количество o.Limit
+            }
 
             _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
         }
@@ -982,6 +1043,7 @@ namespace ArtFinder
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
                 if (!first) await Task.Delay(1050, ct);
                 first = false;
 
@@ -1016,7 +1078,13 @@ namespace ArtFinder
                 }
 
                 long minId = pagePosts.Min(p => p.Id);
-                await DownloadBatchParallelAsync(pagePosts, pageNo, st, handle, ct);
+                await DownloadBatchParallelAsync(pagePosts, pageNo, o, st, handle, ct);
+
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                {
+                    job.Log($"{pfx}Скачано заданное количество артов ({o.Limit}).");
+                    return;
+                }
 
                 pageNo++;
                 if (numeric)
@@ -1045,6 +1113,7 @@ namespace ArtFinder
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
                 if (!first) await Task.Delay(500, ct);
                 first = false;
 
@@ -1059,7 +1128,13 @@ namespace ArtFinder
                     return;
                 }
 
-                await DownloadBatchParallelAsync(pagePosts, displayPageNo, st, handle, ct);
+                await DownloadBatchParallelAsync(pagePosts, displayPageNo, o, st, handle, ct);
+
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                {
+                    job.Log($"{pfx}Скачано заданное количество артов ({o.Limit}).");
+                    return;
+                }
 
                 if (pagePosts.Count < batchSize)
                 {
@@ -1082,6 +1157,7 @@ namespace ArtFinder
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
+                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
                 int pageNo = pid / Rule34PageSize + 1;
                 job.Log($"{pfx}Страница {pageNo}…");
                 string listUrl = $"https://rule34.xxx/index.php?page=post&s=list&tags={Uri.EscapeDataString(tags)}&pid={pid}";
@@ -1115,8 +1191,9 @@ namespace ArtFinder
                 foreach (var id in ids)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
 
-                    await handle(id, pageNo, async () =>
+                    bool more = await handle(id, pageNo, async () =>
                     {
                         await Task.Delay(200, ct);
                         string postUrl = $"https://rule34.xxx/index.php?page=post&s=view&id={id}";
@@ -1149,6 +1226,11 @@ namespace ArtFinder
                     });
 
                     _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
+                    if (!more)
+                    {
+                        job.Log($"{pfx}Скачано заданное количество артов ({o.Limit}).");
+                        return;
+                    }
                 }
 
                 if (ids.Count < Rule34PageSize)
@@ -1265,6 +1347,7 @@ namespace ArtFinder
             saverSkipSketches = ChkSaverSkipSketches.IsChecked == true,
             saverFromCurrent = ChkSaverFromCurrent.IsChecked == true,
             saverSkipExisting = ChkSaverSkipExisting.IsChecked == true,
+            saverLimit = TxtSaverLimit.Text.Trim(),
             loraEnabled = ChkLoraFilterEnabled.IsChecked == true,
             loraArtist = ChkLoraArtist.IsChecked == true,
             loraMeta = ChkLoraMeta.IsChecked == true,
@@ -1290,6 +1373,7 @@ namespace ArtFinder
             ChkSaverSkipSketches.IsChecked = B("saverSkipSketches") ?? false;
             ChkSaverFromCurrent.IsChecked = B("saverFromCurrent") ?? true;
             ChkSaverSkipExisting.IsChecked = B("saverSkipExisting") ?? true;
+            TxtSaverLimit.Text = S("saverLimit") ?? "";
 
             ChkLoraFilterEnabled.IsChecked = B("loraEnabled") ?? true;
             ChkLoraArtist.IsChecked = B("loraArtist") ?? true;

@@ -325,6 +325,14 @@
                                   ToolTip="Отсекает sketch, monochrome, lineart, 3d_(artwork), blender_(artwork)"/>
                         <CheckBox x:Name="ChkSaverFromCurrent" Content="Начать с текущей страницы поиска" IsChecked="True"/>
                         <CheckBox x:Name="ChkSaverSkipExisting" Content="Пропускать уже сохранённые имена файлов" IsChecked="True"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                            <TextBlock Text="Не больше" Style="{StaticResource FieldText}" Margin="0,0,8,0"/>
+                            <TextBox x:Name="TxtSaverLimit" Width="84" TextAlignment="Center" MaxLength="7"
+                                     Tag="все"
+                                     ToolTip="Сколько уникальных артов скачать (оставьте пустым, чтобы качать всё без ограничений)"
+                                     PreviewTextInput="DigitsOnly_PreviewTextInput"/>
+                            <TextBlock Text="артов (пусто — все)" Style="{StaticResource FieldText}" Margin="8,0,0,0"/>
+                        </StackPanel>
                     </StackPanel>
                     <StackPanel Grid.Row="1" Margin="0,10,0,8">
                         <Grid>

@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>icon.ico</ApplicationIcon>
-    <Version>3.3.0</Version>
+    <Version>3.3.1</Version>
     <Product>ArtFinder</Product>
     <DefaultItemExcludes>$(DefaultItemExcludes);Tests\**</DefaultItemExcludes>
     <!-- Манифест: per-monitor DPI и совместимость с Windows 10/11 -->
