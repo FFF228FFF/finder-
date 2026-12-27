@@ -53,7 +53,9 @@ namespace ArtFinder
 
         private string _currentImageFileName = "";
         private string _currentTags = "";
+        private IReadOnlyDictionary<string, TagCategory>? _currentPostCategories;
         private string? _partitionedSourceTags;
+        private LoraFilterOptions? _partitionedWithOptions;
         private List<string> _cachedAllowedTags = new();
         private List<string> _cachedRemovedTags = new();
 
@@ -105,8 +107,6 @@ namespace ArtFinder
             _saveSettingsTimer.Tick += (s, e) => { _saveSettingsTimer.Stop(); SaveSettings(); };
             Closing += OnWindowClosing;
 
-            _ = Task.Run(TagFilter.Warmup);
-
             InitWebView();
         }
 
@@ -116,6 +116,7 @@ namespace ArtFinder
         {
             _saveSettingsTimer.Stop();
             SaveSettings();
+            TagCategoryCache.SaveToDisk();
 
             if (_allowImmediateClose || _activeJobTask == null || _activeJobTask.IsCompleted)
             {
@@ -427,7 +428,12 @@ namespace ArtFinder
                     return;
                 }
 
-                await LoadAndShowArtAsync(version, token, post.FileUrl, post.Tags, postId);
+                // Подгружаем категории новых тегов батчем с e621 параллельно со скачиванием картинки
+                var postTagsList = post.Tags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+                var resolveCatsTask = TagCategoryCache.ResolveMissingFromE621Async(
+                    _http, postTagsList, BooruApi.BuildE621UserAgent(_e621Login), token);
+
+                await LoadAndShowArtAsync(version, token, post.FileUrl, post.Tags, post.TagCategories, postId, resolveCatsTask);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
@@ -471,8 +477,14 @@ namespace ArtFinder
             }
         }
 
-        private async Task LoadAndShowArtAsync(int version, CancellationToken token,
-                                               string imgUrl, string tags, string postId)
+        private async Task LoadAndShowArtAsync(
+            int version,
+            CancellationToken token,
+            string imgUrl,
+            string tags,
+            IReadOnlyDictionary<string, TagCategory>? postCategories,
+            string postId,
+            Task? categoryPreloadTask = null)
         {
             if (BooruApi.IsVideoUrl(imgUrl))
             {
@@ -481,7 +493,12 @@ namespace ArtFinder
                 return;
             }
 
-            var (bitmap, bytes) = await LoadImageAsync(imgUrl, token);
+            var imgTask = LoadImageAsync(imgUrl, token);
+            if (categoryPreloadTask != null)
+            {
+                try { await categoryPreloadTask; } catch { }
+            }
+            var (bitmap, bytes) = await imgTask;
             if (version != _loadVersion) return;
 
             string path = new Uri(BooruApi.NormalizeUrl(imgUrl)).AbsolutePath;
@@ -489,6 +506,8 @@ namespace ArtFinder
             _currentOriginalExt = Path.GetExtension(path).ToLowerInvariant();
             _currentOriginalBytes = bytes;
             _currentTags = tags;
+            _currentPostCategories = postCategories;
+            _partitionedSourceTags = null;
             ShowArt(bitmap, postId);
         }
 
@@ -520,8 +539,9 @@ namespace ArtFinder
 
                 string imgUrl = "";
                 string tags = "";
+                IReadOnlyDictionary<string, TagCategory>? postCats = null;
 
-                // 1. Приоритет: официальный JSON API api.rule34.xxx при наличии ключей
+                // 1. Приоритет: официальный JSON API api.rule34.xxx при наличии ключей (включая fields=tag_info)
                 if (BooruApi.HasRule34Credentials(_r34UserId, _r34ApiKey))
                 {
                     try
@@ -533,16 +553,15 @@ namespace ArtFinder
                         {
                             imgUrl = posts[0].FileUrl!;
                             tags = posts[0].Tags;
+                            postCats = posts[0].TagCategories;
                         }
                     }
                     catch (BooruApiException apiEx) when (apiEx.IsAuthError)
                     {
-                        // Неверные ключи сразу показываем пользователю, чтобы не маскировать ошибку авторизации
                         throw;
                     }
                     catch (Exception) when (!token.IsCancellationRequested && WebView.CoreWebView2 != null)
                     {
-                        // При временном сетевом сбое API пробуем прочитать открытую страницу
                     }
                 }
 
@@ -558,6 +577,8 @@ namespace ArtFinder
                     imgUrl = root.TryGetProperty("img", out var imgProp) ? (imgProp.GetString() ?? "") : "";
                     string tagStr = root.TryGetProperty("tags", out var tagsProp) ? (tagsProp.GetString() ?? "") : "";
                     tags = BooruApi.FormatSpaceSeparatedTags(tagStr);
+                    postCats = ParseDomExtractedCategories(root);
+                    if (postCats != null) TagCategoryCache.Ingest(postCats);
                 }
 
                 if (string.IsNullOrEmpty(imgUrl))
@@ -566,7 +587,7 @@ namespace ArtFinder
                     return;
                 }
 
-                await LoadAndShowArtAsync(version, token, imgUrl, tags, postId);
+                await LoadAndShowArtAsync(version, token, imgUrl, tags, postCats, postId);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex)
@@ -595,34 +616,55 @@ namespace ArtFinder
                 }
                 return '';
             }
-            function pickTags() {
-                var el = doc.querySelector('textarea#tags, textarea[name="tags"]');
-                var v = el ? (el.value || el.textContent || '').trim() : '';
-                if (v) return v;
-                var out = [], seen = {};
-                var anchors = doc.querySelectorAll('#tag-sidebar li a[href*="tags="]');
-                for (var i = 0; i < anchors.length; i++) {
-                    try {
-                        var u = new URL(anchors[i].getAttribute('href'), base);
-                        if (u.searchParams.get('s') !== 'list') continue;
-                        var tg = u.searchParams.get('tags');
-                        if (tg && tg !== 'all' && tg !== 'video' && !seen[tg]) { seen[tg] = 1; out.push(tg); }
-                    } catch (e) { }
+            function pickSidebarInfo() {
+                var out = [], seen = {}, cats = {};
+                var items = doc.querySelectorAll('#tag-sidebar li');
+                for (var i = 0; i < items.length; i++) {
+                    var cls = items[i].className || '';
+                    var mType = /tag-type-([a-z0-9_-]+)/i.exec(cls);
+                    var aList = items[i].querySelectorAll('a[href*="tags="]');
+                    for (var j = 0; j < aList.length; j++) {
+                        try {
+                            var u = new URL(aList[j].getAttribute('href'), base);
+                            if (u.searchParams.get('s') !== 'list') continue;
+                            var tg = u.searchParams.get('tags');
+                            if (tg && tg !== 'all' && tg !== 'video') {
+                                if (!seen[tg]) { seen[tg] = 1; out.push(tg); }
+                                if (mType) cats[tg] = mType[1];
+                            }
+                        } catch (e) { }
+                    }
                 }
-                return out.join(' ');
+                return { list: out, cats: cats };
             }
-            return { img: pickImageUrl(), tags: pickTags() };
+            var sb = pickSidebarInfo();
+            var el = doc.querySelector('textarea#tags, textarea[name="tags"]');
+            var v = el ? (el.value || el.textContent || '').trim() : '';
+            return { img: pickImageUrl(), tags: v || sb.list.join(' '), cats: sb.cats };
         }
         """;
+
+        private static Dictionary<string, TagCategory>? ParseDomExtractedCategories(JsonElement root)
+        {
+            if (!root.TryGetProperty("cats", out var catsEl) || catsEl.ValueKind != JsonValueKind.Object)
+                return null;
+            var map = new Dictionary<string, TagCategory>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in catsEl.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.String) continue;
+                TagCategory c = BooruApi.MapCategoryName(p.Value.GetString());
+                if (c != TagCategory.Unknown)
+                    map[TagCategoryCache.NormalizeKey(p.Name)] = c;
+            }
+            return map.Count > 0 ? map : null;
+        }
 
         private const string Rule34ExtractScript =
             "(function () {" + Rule34ExtractFn + " return r34Extract(document, location.href); })();";
 
         // ════════════════════════════════════════════════
-        //  ЗАГРУЗКА И ДЕКОДИРОВАНИЕ ИЗОБРАЖЕНИЙ
+        //  ЗАГРУЗКА И ДЕКОДИРОВАНИЕ ИЗОБРАЖЕНИЙ (БЕЗ ИСКУССТВЕННЫХ ЛИМИТОВ РАЗМЕРА)
         // ════════════════════════════════════════════════
-        private const long MaxImageBytes = 100L * 1024 * 1024;
-
         private async Task<(BitmapImage bitmap, byte[] bytes)> LoadImageAsync(string url, CancellationToken token)
         {
             byte[] bytes = await DownloadImageWithFallbackAsync(url, token);
@@ -713,15 +755,14 @@ namespace ArtFinder
                 {
                     using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url, cookies), token);
                     resp.EnsureSuccessStatusCode();
-                    CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, resp.Content.Headers.ContentLength);
+                    CheckImageResponse(resp.Content.Headers.ContentType?.MediaType);
 
                     using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
                     await using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
                     await using (var hashingOut = new HashingWriteStream(fs, md5))
                     await using (var net = await resp.Content.ReadAsStreamAsync(token))
-                    await using (var limited = new MaxLengthReadStream(net, MaxImageBytes))
                     {
-                        await limited.CopyToAsync(hashingOut, token);
+                        await net.CopyToAsync(hashingOut, token);
                     }
                     return (tmp, Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant());
                 }
@@ -787,10 +828,10 @@ namespace ArtFinder
             using var resp = await SendWithRetryAsync(() => CreateCdnImageRequest(url, cookieHeader), token);
             resp.EnsureSuccessStatusCode();
             long? contentLen = resp.Content.Headers.ContentLength;
-            CheckImageResponse(resp.Content.Headers.ContentType?.MediaType, contentLen);
+            CheckImageResponse(resp.Content.Headers.ContentType?.MediaType);
 
             await using var net = await resp.Content.ReadAsStreamAsync(token);
-            if (contentLen is > 0 and <= MaxImageBytes)
+            if (contentLen is > 0 and <= int.MaxValue - 64)
             {
                 byte[] buffer = new byte[(int)contentLen.Value];
                 int offset = 0;
@@ -803,57 +844,12 @@ namespace ArtFinder
                 return offset == buffer.Length ? buffer : buffer[..offset];
             }
 
-            await using var limited = new MaxLengthReadStream(net, MaxImageBytes);
             using var mem = new MemoryStream(512 * 1024);
-            await limited.CopyToAsync(mem, token);
+            await net.CopyToAsync(mem, token);
             return mem.ToArray();
         }
 
-        private sealed class MaxLengthReadStream : Stream
-        {
-            private readonly Stream _inner;
-            private readonly long _maxBytes;
-            private long _totalRead;
-
-            public MaxLengthReadStream(Stream inner, long maxBytes)
-            {
-                _inner = inner;
-                _maxBytes = maxBytes;
-            }
-
-            public override bool CanRead => true;
-            public override bool CanSeek => false;
-            public override bool CanWrite => false;
-            public override long Length => throw new NotSupportedException();
-            public override long Position { get => _totalRead; set => throw new NotSupportedException(); }
-            public override void Flush() { }
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-            public override int Read(byte[] buffer, int offset, int count)
-            {
-                int n = _inner.Read(buffer, offset, count);
-                CheckCount(n);
-                return n;
-            }
-
-            public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            {
-                int n = await _inner.ReadAsync(buffer, cancellationToken);
-                CheckCount(n);
-                return n;
-            }
-
-            private void CheckCount(int read)
-            {
-                _totalRead += read;
-                if (_totalRead > _maxBytes)
-                    throw new NotSupportedException($"файл слишком большой (более {_maxBytes / 1024 / 1024} МБ)");
-            }
-        }
-
-        private static void CheckImageResponse(string? mediaType, long? length)
+        private static void CheckImageResponse(string? mediaType)
         {
             if (!string.IsNullOrEmpty(mediaType) &&
                 !mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) &&
@@ -863,8 +859,6 @@ namespace ArtFinder
                     throw new NotSupportedException("сервер вернул HTML-страницу защиты вместо изображения (проверьте сайт в браузере слева или укажите API-ключи в «⚙ API»)");
                 throw new NotSupportedException($"сервер вернул {mediaType}, а не изображение");
             }
-            if (length > MaxImageBytes)
-                throw new NotSupportedException($"файл слишком большой ({length / 1024 / 1024} МБ)");
         }
 
         private static BitmapImage DecodeImage(byte[] bytes)
@@ -982,7 +976,6 @@ namespace ArtFinder
             int statusCode = 0;
             bool netSuccess = false;
             string? contentType = null;
-            long? contentLen = null;
 
             using (var resDoc = JsonDocument.Parse(resJson))
             {
@@ -999,9 +992,6 @@ namespace ArtFinder
                     {
                         if (prop.Name.Equals("content-type", StringComparison.OrdinalIgnoreCase))
                             contentType = (prop.Value.GetString() ?? "").Split(';')[0].Trim();
-                        else if (prop.Name.Equals("content-length", StringComparison.OrdinalIgnoreCase) &&
-                                 long.TryParse(prop.Value.GetString(), out var cl))
-                            contentLen = cl;
                     }
                 }
             }
@@ -1016,12 +1006,11 @@ namespace ArtFinder
                 }
 
                 if (checkImageHeaders)
-                    CheckImageResponse(contentType, contentLen);
+                    CheckImageResponse(contentType);
 
                 if (string.IsNullOrEmpty(streamHandle))
                     throw new HttpRequestException("браузер вернул пустой поток данных");
 
-                long totalWritten = 0;
                 while (true)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -1042,12 +1031,7 @@ namespace ArtFinder
                     }
 
                     if (bytes.Length > 0)
-                    {
-                        totalWritten += bytes.Length;
-                        if (totalWritten > MaxImageBytes)
-                            throw new NotSupportedException($"файл слишком большой (более {MaxImageBytes / 1024 / 1024} МБ)");
                         await destination.WriteAsync(bytes, ct);
-                    }
 
                     if (eof) break;
                 }
@@ -1138,7 +1122,9 @@ namespace ArtFinder
             _currentOriginalExt = "";
             _currentImageFileName = "";
             _currentTags = "";
+            _currentPostCategories = null;
             _partitionedSourceTags = null;
+            _partitionedWithOptions = null;
             _cachedAllowedTags.Clear();
             _cachedRemovedTags.Clear();
             CropRect.Visibility = Visibility.Collapsed;
@@ -1183,10 +1169,13 @@ namespace ArtFinder
                 return;
             }
 
-            if (!string.Equals(_partitionedSourceTags, _currentTags, StringComparison.Ordinal))
+            var opts = CurrentLoraFilterOptions();
+            if (!string.Equals(_partitionedSourceTags, _currentTags, StringComparison.Ordinal) ||
+                _partitionedWithOptions != opts)
             {
-                (_cachedAllowedTags, _cachedRemovedTags) = TagFilter.Partition(_currentTags);
+                (_cachedAllowedTags, _cachedRemovedTags) = LoraTagFilter.CleanBooruTags(_currentTags, opts, _currentPostCategories);
                 _partitionedSourceTags = _currentTags;
+                _partitionedWithOptions = opts;
             }
 
             string caption = Caption.Build(_mainTag, _cachedAllowedTags);
@@ -1196,7 +1185,7 @@ namespace ArtFinder
             TagsExpander.Header = $"Теги текущего арта ({count})";
             if (_cachedRemovedTags.Count > 0)
             {
-                TxtTagsRemoved.Text = $"Исключены фильтром Civitai ({_cachedRemovedTags.Count}): " +
+                TxtTagsRemoved.Text = $"Убрано LoRA-фильтром ({_cachedRemovedTags.Count}): " +
                                       string.Join(", ", _cachedRemovedTags);
                 TxtTagsRemoved.Visibility = Visibility.Visible;
             }
@@ -1671,6 +1660,8 @@ namespace ArtFinder
             string saveDir = _savePath;
             string mainTag = _mainTag;
             string tags = _currentTags;
+            var postCats = _currentPostCategories;
+            var loraOpts = CurrentLoraFilterOptions();
             byte[] originalBytes = _currentOriginalBytes;
             string originalExt = _currentOriginalExt;
 
@@ -1716,11 +1707,11 @@ namespace ArtFinder
                     });
                 }
 
-                int removed = await WriteCaptionAsync(Path.Combine(saveDir, baseName + ".txt"), tags, mainTag);
+                int removed = await WriteCaptionAsync(Path.Combine(saveDir, baseName + ".txt"), tags, mainTag, loraOpts, postCats);
 
                 var notes = new List<string>();
                 if (overwritten) notes.Add("файл перезаписан");
-                if (removed > 0) notes.Add($"исключено запрещённых тегов: {removed}");
+                if (removed > 0) notes.Add($"очищено мусорных тегов: {removed}");
                 string saved = crop ? "✔ Кроп сохранён" : "✔ Оригинал сохранён";
                 SetStatus(notes.Count > 0 ? $"{saved} ({string.Join("; ", notes)})" : saved);
                 ClearStatusLater(notes.Count > 0 ? 4000 : 2500);
@@ -1738,9 +1729,14 @@ namespace ArtFinder
             }
         }
 
-        private static async Task<int> WriteCaptionAsync(string path, string tags, string mainTag)
+        private static async Task<int> WriteCaptionAsync(
+            string path,
+            string tags,
+            string mainTag,
+            LoraFilterOptions loraOpts,
+            IReadOnlyDictionary<string, TagCategory>? postCategories = null)
         {
-            var (allowed, removed) = TagFilter.Partition(tags);
+            var (allowed, removed) = LoraTagFilter.CleanBooruTags(tags, loraOpts, postCategories);
             string caption = Caption.Build(mainTag, allowed);
             await AtomicFile.WriteTextAsync(path, caption, TextCodec.Utf8NoBom, overwrite: true);
             return removed.Count;

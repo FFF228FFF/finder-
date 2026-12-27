@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>icon.ico</ApplicationIcon>
-    <Version>3.2.0</Version>
+    <Version>3.3.0</Version>
     <Product>ArtFinder</Product>
     <DefaultItemExcludes>$(DefaultItemExcludes);Tests\**</DefaultItemExcludes>
     <!-- Манифест: per-monitor DPI и совместимость с Windows 10/11 -->
@@ -15,11 +15,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Resource, а не Content: иконка окна встраивается в сборку и находится
-         и в однофайловой публикации (Content-файл там не разрешался → падение). -->
     <Resource Include="icon.ico" />
-    <!-- Список запрещённых тегов Civitai для TagFilter -->
-    <EmbeddedResource Include="Resources\BlockedTags.txt" LogicalName="ArtFinder.Resources.BlockedTags.txt" />
   </ItemGroup>
 
   <ItemGroup>

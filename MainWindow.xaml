@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="ArtFinder"
-        Height="900" Width="1400" MinWidth="940" MinHeight="600"
+        Height="920" Width="1420" MinWidth="960" MinHeight="620"
         Icon="icon.ico"
         Background="{StaticResource BgDark}"
         Foreground="{StaticResource TextPrimary}"
@@ -37,9 +37,9 @@
 
         <Grid Grid.Row="0">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition x:Name="ColLeft"  Width="2.2*" MinWidth="500"/>
+                <ColumnDefinition x:Name="ColLeft"  Width="2.15*" MinWidth="500"/>
                 <ColumnDefinition Width="5"/>
-                <ColumnDefinition x:Name="ColRight" Width="1*"   MinWidth="400"/>
+                <ColumnDefinition x:Name="ColRight" Width="1*"    MinWidth="420"/>
             </Grid.ColumnDefinitions>
 
             <!-- ══════════════ ЛЕВАЯ ПАНЕЛЬ ══════════════ -->
@@ -118,14 +118,16 @@
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Вкладки: кроп и бывшие Python-утилиты — всё в одном окне -->
+                <!-- Вкладки правой панели -->
                 <Border Grid.Row="0" Background="{StaticResource BgCard}" CornerRadius="6" Padding="3" Margin="0,0,0,10">
                     <UniformGrid Rows="1">
-                        <RadioButton x:Name="TabCrop"     Content="Кроп"        Style="{StaticResource TabButton}"
+                        <RadioButton x:Name="TabCrop"    Content="Кроп"        Style="{StaticResource TabButton}"
                                      GroupName="RightTabs" IsChecked="True" Checked="Tab_Checked"/>
-                        <RadioButton x:Name="TabSaver"    Content="Скачать всё" Style="{StaticResource TabButton}"
+                        <RadioButton x:Name="TabSaver"   Content="Скачать всё" Style="{StaticResource TabButton}"
                                      GroupName="RightTabs" Checked="Tab_Checked"/>
-                        <RadioButton x:Name="TabMirror"   Content="Зеркало"     Style="{StaticResource TabButton}"
+                        <RadioButton x:Name="TabCleaner" Content="Чистка LoRA" Style="{StaticResource TabButton}"
+                                     GroupName="RightTabs" Checked="Tab_Checked"/>
+                        <RadioButton x:Name="TabMirror"  Content="Зеркало"     Style="{StaticResource TabButton}"
                                      GroupName="RightTabs" Checked="Tab_Checked"/>
                     </UniformGrid>
                 </Border>
@@ -135,10 +137,7 @@
                 <Grid x:Name="RightPanel" SizeChanged="RightPanel_SizeChanged">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
-                        <!-- Поле кропа занимает всё свободное место -->
                         <RowDefinition Height="*" MinHeight="140"/>
-                        <!-- Управление: прокручивается, только если окно слишком низкое
-                             (MaxHeight выставляется в RightPanel_SizeChanged) -->
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
 
@@ -154,7 +153,6 @@
                     <Border Grid.Row="1" Background="{StaticResource BgCanvas}"
                             BorderBrush="{StaticResource BorderColor}" BorderThickness="1"
                             CornerRadius="6" ClipToBounds="True" Margin="0,0,0,8">
-                        <!-- WorkArea — контейнер, по которому считается GetImageRect() -->
                         <Grid x:Name="WorkArea" Background="Transparent" Focusable="True"
                               FocusVisualStyle="{x:Null}"
                               SizeChanged="WorkArea_SizeChanged"
@@ -177,19 +175,16 @@
                                     MouseLeftButtonUp="CropCanvas_MouseUp"
                                     LostMouseCapture="CropCanvas_LostMouseCapture">
 
-                                <!-- Затемнение вне рамки -->
                                 <Rectangle x:Name="OverlayTop"    Fill="#B0000000" IsHitTestVisible="False"/>
                                 <Rectangle x:Name="OverlayBottom" Fill="#B0000000" IsHitTestVisible="False"/>
                                 <Rectangle x:Name="OverlayLeft"   Fill="#B0000000" IsHitTestVisible="False"/>
                                 <Rectangle x:Name="OverlayRight"  Fill="#B0000000" IsHitTestVisible="False"/>
 
-                                <!-- Рамка кропа -->
                                 <Rectangle x:Name="CropRect"
                                            Stroke="{StaticResource AccentYellow}" StrokeThickness="2"
                                            Fill="Transparent" Cursor="SizeAll"
                                            Visibility="Collapsed"/>
 
-                                <!-- Ручка ресайза -->
                                 <Rectangle x:Name="ResizeHandle"
                                            Width="14" Height="14"
                                            Fill="{StaticResource AccentYellow}" Cursor="SizeNWSE"
@@ -207,7 +202,7 @@
                     <ScrollViewer x:Name="ControlsScroll" Grid.Row="2" Focusable="False"
                                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
-                    <!-- Размер рамки: можно ввести точное значение -->
+                    <!-- Размер рамки -->
                     <Grid Margin="0,0,0,8">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -256,9 +251,9 @@
 
                     <!-- Главный тег -->
                     <StackPanel Margin="0,0,0,10">
-                        <Label Content="ГЛАВНЫЙ ТЕГ" Target="{Binding ElementName=TxtMainTag}"/>
+                        <Label Content="ГЛАВНЫЙ ТЕГ (ЕДИНЫЙ ТРИГГЕР ПЕРСОНАЖА)" Target="{Binding ElementName=TxtMainTag}"/>
                         <TextBox x:Name="TxtMainTag"
-                                 Tag="триггер-слово, можно несколько через запятую"
+                                 Tag="триггер-слово персонажа (ставится первым в .txt)"
                                  ToolTip="Добавляется первым в каждый файл тегов"
                                  TextChanged="TxtMainTag_TextChanged"/>
                     </StackPanel>
@@ -276,25 +271,31 @@
 
                     <!-- Теги: ровно то, что будет записано в .txt -->
                     <Expander x:Name="TagsExpander" Header="Теги текущего арта">
-                        <Border Background="{StaticResource BgCard}" CornerRadius="4"
-                                Padding="8,6" Margin="0,4,0,0">
-                            <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
-                                <StackPanel>
-                                    <TextBlock x:Name="TxtTagsPreview" Foreground="{StaticResource TextPrimary}"
-                                               FontSize="11" TextWrapping="Wrap"
-                                               Text="(теги не загружены)"/>
-                                    <TextBlock x:Name="TxtTagsRemoved" Foreground="{StaticResource StatusError}"
-                                               FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"
-                                               Visibility="Collapsed"/>
-                                </StackPanel>
-                            </ScrollViewer>
-                        </Border>
+                        <StackPanel Margin="0,4,0,0">
+                            <CheckBox x:Name="ChkLoraFilterEnabled"
+                                      Content="Очистка мусорных тегов под LoRA (настройки во вкладке «Чистка LoRA»)"
+                                      IsChecked="True" FontSize="11"
+                                      Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                            <Border Background="{StaticResource BgCard}" CornerRadius="4"
+                                    Padding="8,6" Margin="0,4,0,0">
+                                <ScrollViewer MaxHeight="150" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel>
+                                        <TextBlock x:Name="TxtTagsPreview" Foreground="{StaticResource TextPrimary}"
+                                                   FontSize="11" TextWrapping="Wrap"
+                                                   Text="(теги не загружены)"/>
+                                        <TextBlock x:Name="TxtTagsRemoved" Foreground="{StaticResource TextDim}"
+                                                   FontSize="11" TextWrapping="Wrap" Margin="0,6,0,0"
+                                                   Visibility="Collapsed"/>
+                                    </StackPanel>
+                                </ScrollViewer>
+                            </Border>
+                        </StackPanel>
                     </Expander>
                     </StackPanel>
                     </ScrollViewer>
                 </Grid>
 
-                <!-- ══════ Вкладка «Скачать всё» (бывший Art Saver) ══════ -->
+                <!-- ══════ Вкладка «Скачать всё» ══════ -->
                 <Grid x:Name="PanelSaver" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
@@ -304,32 +305,28 @@
                     <StackPanel Grid.Row="0">
                         <TextBlock Text="Скачать всё из поиска" Style="{StaticResource ToolTitle}"/>
                         <TextBlock Style="{StaticResource ToolHint}"
-                                   Text="Сохраняет оригиналы артов и .txt-описания в папку сохранения. Видео пропускаются. Поддерживается одновременная закачка сразу с обоих сайтов с автоматическим отсевом дубликатов."/>
-                        <Border Background="{StaticResource BgCard}" CornerRadius="4" Padding="8,6" Margin="0,10,0,8">
+                                   Text="Сохраняет оригиналы артов и очищенные под LoRA .txt-описания в папку сохранения. Видео пропускаются."/>
+                        <Border Background="{StaticResource BgCard}" CornerRadius="4" Padding="8,6" Margin="0,8,0,6">
                             <TextBlock x:Name="TxtSaverSearch" TextWrapping="Wrap" FontSize="12"
                                        Foreground="{StaticResource TextPrimary}"
                                        Text="Откройте страницу поиска на e621 или rule34"/>
                         </Border>
-                        <Label Content="ТЕГИ ДЛЯ СКАЧИВАНИЯ (ПОДХВАТЫВАЮТСЯ ИЗ ПОИСКА ИЛИ ВВОДЯТСЯ ВРУЧНУЮ)" Target="{Binding ElementName=TxtSaverTags}"/>
+                        <Label Content="ТЕГИ ПОИСКА (ИЗ БРАУЗЕРА ИЛИ ВРУЧНУЮ)" Target="{Binding ElementName=TxtSaverTags}"/>
                         <TextBox x:Name="TxtSaverTags" Margin="0,0,0,6"
                                  Tag="теги через пробел (например: wolf solo)"
                                  ToolTip="По этим тегам идёт скачивание (в том числе одновременно с обоих сайтов)"/>
                         <CheckBox x:Name="ChkSaverBothSites" Content="Скачивать одновременно с обоих сайтов (e621 + rule34)"
-                                  Checked="ChkSaverBothSites_Changed" Unchecked="ChkSaverBothSites_Changed"
-                                  ToolTip="Параллельно выкачивает уникальные арты сразу с e621.net и rule34.xxx в одну папку"/>
+                                  Checked="ChkSaverBothSites_Changed" Unchecked="ChkSaverBothSites_Changed"/>
                         <CheckBox x:Name="ChkSaverDedup" Content="Умный отсев дубликатов (хеш картинки + хеш тегов)" IsChecked="True"
-                                  ToolTip="Сверяет контрольные суммы изображения (MD5 + визуальный dHash) и тегов — отсекает дубликаты даже с другими ID, именами файлов в датасете или пережатием PNG/JPG"/>
+                                  ToolTip="Сверяет MD5, визуальный 64-битный dHash и контрольную сумму тегов"/>
+                        <CheckBox x:Name="ChkSaverSkipComics" Content="Не скачивать комиксы, многопанельники и бабблы диалогов" IsChecked="True"
+                                  ToolTip="Отсекает посты с тегами comic, multi_panel, speech_bubble, dialogue, meme"/>
+                        <CheckBox x:Name="ChkSaverSkipSketches" Content="Не скачивать скетчи, ч/б монохром и 3D-рендеры"
+                                  ToolTip="Отсекает sketch, monochrome, lineart, 3d_(artwork), blender_(artwork)"/>
                         <CheckBox x:Name="ChkSaverFromCurrent" Content="Начать с текущей страницы поиска" IsChecked="True"/>
-                        <CheckBox x:Name="ChkSaverSkipExisting" Content="Пропускать уже сохранённые имена файлов" IsChecked="True"
-                                  ToolTip="Можно остановить и потом продолжить с того же места"/>
-                        <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                            <TextBlock Text="Не больше" Style="{StaticResource FieldText}" Margin="0,0,8,0"/>
-                            <TextBox x:Name="TxtSaverLimit" Width="80" Tag="все" MaxLength="6" TextAlignment="Center"
-                                     PreviewTextInput="DigitsOnly_PreviewTextInput"/>
-                            <TextBlock Text="артов" Style="{StaticResource FieldText}" Margin="8,0,0,0"/>
-                        </StackPanel>
+                        <CheckBox x:Name="ChkSaverSkipExisting" Content="Пропускать уже сохранённые имена файлов" IsChecked="True"/>
                     </StackPanel>
-                    <StackPanel Grid.Row="1" Margin="0,12,0,8">
+                    <StackPanel Grid.Row="1" Margin="0,10,0,8">
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -346,7 +343,112 @@
                     </StackPanel>
                     <TextBox x:Name="LogSaver" Grid.Row="2" Style="{StaticResource LogBox}"/>
                 </Grid>
-                <!-- ══════ Вкладка «Зеркало» (бывший Dataset Mirror) ══════ -->
+
+                <!-- ══════ Вкладка «Чистка LoRA» (правила .txt + частотный отсев постоянной внешности) ══════ -->
+                <Grid x:Name="PanelCleaner" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*" MinHeight="110"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="95"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0">
+                        <TextBlock Text="Чистка тегов под LoRA (NoobAI / Illustrious / SDXL)" Style="{StaticResource ToolTitle}"/>
+                        <TextBlock Style="{StaticResource ToolHint}"
+                                   Text="Настройки ниже работают автоматически при любом сохранении и в «Скачать всё», а также позволяют дочистить готовую папку и вырезать постоянные признаки внешности персонажа в триггер."/>
+
+                        <Border Background="{StaticResource BgCard}" CornerRadius="5" Padding="8,6" Margin="0,8,0,8">
+                            <StackPanel>
+                                <TextBlock Text="АВТОМАТИЧЕСКИЙ ФИЛЬТР МУСОРНЫХ ТЕГОВ В .TXT" FontSize="11"
+                                           Foreground="{StaticResource TextMuted}" Margin="0,0,0,4"/>
+                                <CheckBox x:Name="ChkLoraArtist" Content="Авторы, никнеймы, вотермарки, подписи и ссылки"
+                                          IsChecked="True" Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                                <CheckBox x:Name="ChkLoraMeta" Content="Мета-теги, годы (2020–2026), разрешение (*_res) и софт"
+                                          IsChecked="True" Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                                <CheckBox x:Name="ChkLoraCopyright" Content="Копирайты, студии и франшизы"
+                                          IsChecked="True" Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                                <CheckBox x:Name="ChkLoraCharacter" Content="Имена персонажей с сайта (оставлять только Главный тег)"
+                                          IsChecked="True" Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                                <CheckBox x:Name="ChkLoraTaxonomy" Content="Схлопывать биологические цепочки e621 и языки текста"
+                                          IsChecked="True" Checked="LoraFilterOption_Changed" Unchecked="LoraFilterOption_Changed"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Панель частотного анализа папки -->
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="BtnCleanerAnalyze" Grid.Column="0" Content="🔍 Анализ тегов папки"
+                                    Style="{StaticResource BaseBtn}" Height="30" Margin="0,0,6,0"
+                                    Click="BtnCleanerAnalyze_Click"
+                                    ToolTip="Показать частоту всех тегов в папке сохранения для выбора постоянной внешности персонажа"/>
+                            <Button x:Name="BtnCleanerSelectFreq" Grid.Column="1" Content="Внешность ≥ 65%"
+                                    Style="{StaticResource BaseBtn}" Height="30" Margin="0,0,6,0"
+                                    Click="BtnCleanerSelectFreq_Click"
+                                    ToolTip="Автоматически отметить частые черты внешности (не трогая solo/duo/одежду), чтобы запечь их в триггер"/>
+                            <Button x:Name="BtnCleanerClearSel" Grid.Column="2" Content="Сброс"
+                                    Style="{StaticResource BaseBtn}" Height="30"
+                                    Click="BtnCleanerClearSel_Click"/>
+                        </Grid>
+
+                        <TextBox x:Name="TxtCleanerFilter" Margin="0,0,0,6"
+                                 Tag="поиск по списку ниже (напр. eyes, fur, hair)"
+                                 TextChanged="TxtCleanerFilter_TextChanged"/>
+                    </StackPanel>
+
+                    <!-- Список тегов папки с частотой встречаемости -->
+                    <Border Grid.Row="1" Background="{StaticResource BgCanvas}" BorderBrush="{StaticResource BorderColor}"
+                            BorderThickness="1" CornerRadius="4" Padding="4">
+                        <Grid>
+                            <TextBlock x:Name="TxtCleanerPlaceholder" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       TextAlignment="Center" TextWrapping="Wrap" Margin="14" FontSize="11"
+                                       Foreground="{StaticResource TextDim}"
+                                       Text="Нажмите «🔍 Анализ тегов папки», чтобы увидеть самые частые признаки персонажа и отметить те, которые нужно вырезать в триггерворд"/>
+                            <ListBox x:Name="LstCleanerTags" Background="Transparent" BorderThickness="0"
+                                     VirtualizingPanel.IsVirtualizing="True"
+                                     VirtualizingPanel.VirtualizationMode="Recycling"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemContainerStyle>
+                                    <Style TargetType="ListBoxItem">
+                                        <Setter Property="Padding" Value="2,1"/>
+                                        <Setter Property="Background" Value="Transparent"/>
+                                        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                                        <Setter Property="Template">
+                                            <Setter.Value>
+                                                <ControlTemplate TargetType="ListBoxItem">
+                                                    <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                                                        <ContentPresenter/>
+                                                    </Border>
+                                                </ControlTemplate>
+                                            </Setter.Value>
+                                        </Setter>
+                                    </Style>
+                                </ListBox.ItemContainerStyle>
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                                  Content="{Binding DisplayLabel}"
+                                                  Foreground="{StaticResource TextPrimary}"/>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Grid>
+                    </Border>
+
+                    <StackPanel Grid.Row="2" Margin="0,8,0,6">
+                        <CheckBox x:Name="ChkCleanerRecursive" Content="Включая подпапки"/>
+                        <Button x:Name="BtnCleanerRun" Margin="0,6,0,0" Content="🧹  Применить чистку ко всем .txt папки"
+                                Style="{StaticResource BlueBtn}" Height="36" Click="BtnCleanerRun_Click"/>
+                    </StackPanel>
+
+                    <TextBox x:Name="LogCleaner" Grid.Row="3" Style="{StaticResource LogBox}"/>
+                </Grid>
+
+                <!-- ══════ Вкладка «Зеркало» ══════ -->
                 <Grid x:Name="PanelMirror" Visibility="Collapsed">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
@@ -364,7 +466,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBox x:Name="TxtMirrorFolder" IsReadOnly="True" Tag="(папка не выбрана)"
-                                     ToolTip="Та же папка, куда сохраняются посты. «Обзор…» меняет её для обеих вкладок"/>
+                                     ToolTip="Та же папка, куда сохраняются посты. «Обзор…» меняет её для всех вкладок"/>
                             <Button Grid.Column="1" Content="Обзор…" Style="{StaticResource BaseBtn}" Margin="6,0,0,0"
                                     Height="30" Click="BtnChoosePath_Click"/>
                         </Grid>
@@ -401,7 +503,6 @@
                     <TextBlock x:Name="TxtHotkeys" VerticalAlignment="Center" FontSize="11"
                                Foreground="{StaticResource TextDim}"
                                Text="Ctrl+S — кроп  ·  Ctrl+Shift+S — оригинал  ·  Ctrl+L — адрес"/>
-                    <!-- Фоновая задача: название, прогресс, остановка -->
                     <StackPanel x:Name="JobPanel" Orientation="Horizontal" Visibility="Collapsed">
                         <TextBlock x:Name="TxtJob" VerticalAlignment="Center" FontSize="11" MaxWidth="420"
                                    TextTrimming="CharacterEllipsis" Foreground="{StaticResource TextPrimary}"/>

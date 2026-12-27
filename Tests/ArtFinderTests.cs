@@ -144,7 +144,7 @@ namespace ArtFinder.Tests
             Assert.True(BooruApi.HasRule34Credentials(uid, key));
 
             string url = BooruApi.BuildRule34ListApiUrl("all", pageIndex: 2, limit: 42, uid, key);
-            Assert.Contains("page=dapi&s=post&q=index&json=1", url);
+            Assert.Contains("page=dapi&s=post&q=index&json=1&fields=tag_info", url);
             Assert.Contains("pid=2", url);
             Assert.Contains("limit=42", url);
             Assert.DoesNotContain("tags=all", url);
@@ -234,22 +234,142 @@ namespace ArtFinder.Tests
         }
 
         // ════════════════════════════════════════════════════════════════
-        //  3. ТЕСТЫ ФИЛЬТРАЦИИ ТЕГОВ, ПОДПИСЕЙ, AD-BLOCK И DATASET MIRROR
+        //  3. ТЕСТЫ ФИЛЬТРАЦИИ LORA-ТЕГОВ (БЕЗ ЦЕНЗУРЫ CIVITAI), ЧИСТКИ ПАПКИ И MIRROR
         // ════════════════════════════════════════════════════════════════
         [Fact]
-        public void TagFilterAndCaption_FiltersProhibitedTagsAndFormatsCivitaiCaption()
+        public void LoraTagFilter_StripsCreditsMetaCopyrightCharactersAndTaxonomy_WithoutCivitaiCensorship()
         {
-            // "12_year_old" и "child" отсекаются по одиночным правилам, а "celebrity" + "abuse" — по межтеговой комбинации [harmful]
-            var (allowed, removed) = TagFilter.Partition("solo\n\nfluffy_tail\n\n12_year_old\n\nchild\n\ncelebrity\n\nabuse");
-            Assert.Contains("solo", allowed);
-            Assert.Contains("fluffy_tail", allowed);
-            Assert.Contains("12_year_old", removed);
-            Assert.Contains("child", removed);
-            Assert.Contains("celebrity", removed);
-            Assert.Contains("abuse", removed);
+            var postCats = new System.Collections.Generic.Dictionary<string, TagCategory>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["miles_df"] = TagCategory.Artist,
+                ["zootopia"] = TagCategory.Copyright,
+                ["nick_wilde"] = TagCategory.Character,
+                ["dobermann"] = TagCategory.Species
+            };
 
-            string caption = Caption.Build("my_trigger, style_tag", allowed);
-            Assert.Equal("my_trigger, style_tag, solo, fluffy_tail", caption);
+            string rawTags = string.Join("\n\n", new[]
+            {
+                // Авторы и подписи (должны удалиться)
+                "miles_df", "patreon", "watermark", "signature", "commission",
+                // Мета, годы, разрешение, качество, софт (должны удалиться)
+                "2025", "absurd_res", "hi_res", "masterpiece", "digital_media_(artwork)", "16:9",
+                // Копирайт и персонаж с сайта (должны удалиться, остаётся только Главный тег)
+                "zootopia", "nick_wilde",
+                // Языковой шум (english_text -> text, english_description -> удаляется)
+                "english_text", "english_description", "translation_request",
+                // Биологическая матрёшка e621 (схлопывается до dobermann + anthro)
+                "organism", "animal", "chordate", "vertebrate", "mammal", "canid", "canis", "canine", "domestic_dog", "pinscher", "dobermann", "anthro",
+                // Полезные переменные теги + взрослые/ранее цензурировавшиеся Civitai теги (НЕ должны удаляться!)
+                "solo", "nude", "standing", "night", "feral", "cub", "loli", "explicit_test_tag"
+            });
+
+            var (kept, removed) = LoraTagFilter.CleanBooruTags(rawTags, LoraFilterOptions.Default, postCats);
+
+            // Проверяем, что весь мусор вычищен
+            Assert.Contains("miles df", removed);
+            Assert.Contains("patreon", removed);
+            Assert.Contains("watermark", removed);
+            Assert.Contains("2025", removed);
+            Assert.Contains("absurd res", removed);
+            Assert.Contains("digital media (artwork)", removed);
+            Assert.Contains("zootopia", removed);
+            Assert.Contains("nick wilde", removed);
+            Assert.Contains("english description", removed);
+            Assert.Contains("mammal", removed);
+            Assert.Contains("canid", removed);
+            Assert.Contains("canis", removed);
+            Assert.Contains("canine", removed);
+            Assert.Contains("domestic dog", removed);
+            Assert.Contains("pinscher", removed);
+
+            // Проверяем, что конкретный вид, текст и полезные теги остались
+            Assert.Contains("dobermann", kept);
+            Assert.Contains("anthro", kept);
+            Assert.Contains("text", kept);
+            Assert.DoesNotContain("english text", kept);
+            Assert.Contains("solo", kept);
+            Assert.Contains("nude", kept);
+            Assert.Contains("standing", kept);
+            Assert.Contains("night", kept);
+
+            // Цензуры Civitai больше нет — любые контентные теги сохраняются без фильтрации
+            Assert.Contains("feral", kept);
+            Assert.Contains("cub", kept);
+            Assert.Contains("loli", kept);
+            Assert.Contains("explicit test tag", kept);
+
+            string caption = Caption.Build("my_char_trigger", kept);
+            Assert.StartsWith("my_char_trigger, ", caption);
+        }
+
+        [Fact]
+        public void LoraTagFilter_PostSkipReason_DetectsComicsSpeechBubblesSketchesAnd3D()
+        {
+            var filterBoth = new SaverPostFilterOptions(SkipComicsAndSpeechBubbles: true, SkipSketchesMonochrome3D: true);
+            var filterNone = new SaverPostFilterOptions(SkipComicsAndSpeechBubbles: false, SkipSketchesMonochrome3D: false);
+
+            Assert.NotNull(LoraTagFilter.CheckPostSkipReason(new[] { "solo", "comic", "wolf" }, filterBoth));
+            Assert.NotNull(LoraTagFilter.CheckPostSkipReason(new[] { "solo", "speech_bubble" }, filterBoth));
+            Assert.NotNull(LoraTagFilter.CheckPostSkipReason(new[] { "solo", "monochrome", "sketch" }, filterBoth));
+            Assert.NotNull(LoraTagFilter.CheckPostSkipReason(new[] { "solo", "blender_(artwork)" }, filterBoth));
+
+            Assert.Null(LoraTagFilter.CheckPostSkipReason(new[] { "solo", "wolf", "night" }, filterBoth));
+            Assert.Null(LoraTagFilter.CheckPostSkipReason(new[] { "comic", "sketch" }, filterNone));
+        }
+
+        [Fact]
+        public void DatasetTagCleaner_AnalyzesFrequenciesAndCleansConstantAppearanceTraits()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "ArtFinderCleanerTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // 4 файла датасета персонажа: "green eyes" и "black fur" в 4/4 (100%), "solo" в 4/4 (сцена/состав),
+                // одежда/фон меняются от кадра к кадру, плюс в файлах затесался старый мусор (2024, hi res, watermark).
+                File.WriteAllText(Path.Combine(tempDir, "01.txt"), "my_dog, solo, green eyes, black fur, red jacket, outdoors, 2024, hi res");
+                File.WriteAllText(Path.Combine(tempDir, "02.txt"), "my_dog, solo, green eyes, black fur, nude, indoors, watermark");
+                File.WriteAllText(Path.Combine(tempDir, "03.txt"), "my_dog, solo, green eyes, black fur, t-shirt, night, mammal, canid, dobermann");
+                File.WriteAllText(Path.Combine(tempDir, "04.txt"), "my_dog, solo, green eyes, black fur, sitting, simple background");
+
+                var analysis = DatasetTagCleaner.AnalyzeFolder(tempDir, mainTag: "my_dog", recursive: false);
+                Assert.Equal(4, analysis.TotalFiles);
+
+                // Главный триггер не попадает в список кандидатов на удаление
+                Assert.DoesNotContain(analysis.Tags, t => t.Tag == "my dog");
+
+                var greenEyes = analysis.Tags.First(t => t.Tag == "green eyes");
+                Assert.Equal(100, greenEyes.Percent);
+                Assert.False(greenEyes.IsSceneOrCountTag);
+
+                var solo = analysis.Tags.First(t => t.Tag == "solo");
+                Assert.Equal(100, solo.Percent);
+                Assert.True(solo.IsSceneOrCountTag);
+
+                // Имитируем кнопку «Внешность ≥ 65%»: вырезаем частые не-сценовые черты (green eyes, black fur) + автофильтр LoRA
+                var customToBake = analysis.Tags
+                    .Where(t => t.Ratio >= 0.65 && !t.IsSceneOrCountTag)
+                    .Select(t => t.Tag)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                Assert.Contains("green eyes", customToBake);
+                Assert.Contains("black fur", customToBake);
+                Assert.DoesNotContain("solo", customToBake);
+
+                var cleanRes = DatasetTagCleaner.CleanFolder(
+                    new DatasetTagCleaner.CleanOptions(tempDir, Recursive: false, MainTag: "my_dog", LoraFilterOptions.Default, customToBake),
+                    new TestJobReporter());
+
+                Assert.Equal(4, cleanRes.UpdatedFiles);
+                Assert.Equal(0, cleanRes.Errors);
+
+                Assert.Equal("my_dog, solo, red jacket, outdoors", File.ReadAllText(Path.Combine(tempDir, "01.txt")));
+                Assert.Equal("my_dog, solo, nude, indoors", File.ReadAllText(Path.Combine(tempDir, "02.txt")));
+                Assert.Equal("my_dog, solo, t-shirt, night, dobermann", File.ReadAllText(Path.Combine(tempDir, "03.txt")));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
 
         [Fact]
@@ -467,7 +587,16 @@ namespace ArtFinder.Tests
             Assert.Equal(imagePost.Id, singleParsed.Id);
             Assert.Equal(imagePost.FileUrl, singleParsed.FileUrl);
 
-            // 3. Реальное потоковое скачивание картинки с static1.e621.net на диск через AtomicFile
+            // 3. Пакетная подгрузка категорий тегов через /tags.json (artist / copyright / character / species / meta)
+            await Task.Delay(1050);
+            await TagCategoryCache.ResolveMissingFromE621Async(
+                http, new[] { "zootopia", "nick_wilde", "hi_res", "wolf" }, ua);
+            Assert.Equal(TagCategory.Copyright, TagCategoryCache.Get("zootopia"));
+            Assert.Equal(TagCategory.Character, TagCategoryCache.Get("nick_wilde"));
+            Assert.Equal(TagCategory.Meta, TagCategoryCache.Get("hi_res"));
+            Assert.Equal(TagCategory.Species, TagCategoryCache.Get("wolf"));
+
+            // 4. Реальное потоковое скачивание картинки с static1.e621.net на диск через AtomicFile
             string tmpImg = Path.Combine(Path.GetTempPath(), $"e6_live_{Guid.NewGuid():N}{Path.GetExtension(new Uri(imagePost.FileUrl!).AbsolutePath)}");
             try
             {

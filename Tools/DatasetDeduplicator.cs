@@ -128,8 +128,14 @@ namespace ArtFinder.Tools
         // ════════════════════════════════════════════════════════════════
         public static TagSignature ComputeTagSignatureFromBooruTags(string rawBooruTags, string? mainTagToIgnore = null)
         {
-            var (allowed, _) = TagFilter.Partition(rawBooruTags);
-            return BuildSignature(allowed, mainTagToIgnore);
+            if (string.IsNullOrWhiteSpace(rawBooruTags))
+                return new TagSignature("", Array.Empty<uint>());
+
+            var parts = rawBooruTags.Contains("\n\n", StringComparison.Ordinal)
+                ? rawBooruTags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+                : rawBooruTags.Split(',', StringSplitOptions.RemoveEmptyEntries);
+
+            return BuildSignature(parts, mainTagToIgnore);
         }
 
         public static TagSignature ComputeTagSignatureFromCaptionText(string captionText, string? mainTagToIgnore = null)
@@ -528,12 +534,7 @@ namespace ArtFinder.Tools
         {
             try
             {
-                // Ограничиваем размер файла кеша последними 30 000 записями
-                IEnumerable<KeyValuePair<string, CachedDiskHash>> items = cache;
-                if (cache.Count > 30_000)
-                    items = cache.OrderByDescending(kv => kv.Value.LastWriteUtcTicks).Take(25_000);
-
-                var dict = items.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
+                var dict = cache.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase);
                 string json = JsonSerializer.Serialize(dict);
                 AtomicFile.WriteBytes(CacheFilePath, TextCodec.Utf8NoBom.GetBytes(json), overwrite: true);
             }

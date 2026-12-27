@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -20,22 +21,38 @@ using Microsoft.Web.WebView2.Core;
 
 namespace ArtFinder
 {
-    // Вкладки правой панели: пакетное скачивание («Скачать всё» с кросс-сайтовой дедупликацией) и «Зеркало» датасета.
+    // Вкладки правой панели: «Скачать всё» (без лимитов, с кросс-сайтовой дедупликацией и LoRA-фильтром),
+    // «Чистка LoRA» (частотный анализатор и пакетная очистка .txt) и «Зеркало» датасета.
     public partial class MainWindow
     {
         // ════════════════════════════════════════════════
-        //  ВКЛАДКИ
+        //  ВКЛАДКИ И ОПЦИИ LORA-ФИЛЬТРА
         // ════════════════════════════════════════════════
         private void Tab_Checked(object s, RoutedEventArgs e)
         {
-            if (RightPanel == null || PanelSaver == null || PanelMirror == null) return;
+            if (RightPanel == null || PanelSaver == null || PanelCleaner == null || PanelMirror == null) return;
             RightPanel.Visibility = TabCrop.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PanelSaver.Visibility = TabSaver.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+            PanelCleaner.Visibility = TabCleaner.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
             PanelMirror.Visibility = TabMirror.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void DigitsOnly_PreviewTextInput(object s, TextCompositionEventArgs e) =>
-            e.Handled = !e.Text.All(char.IsAsciiDigit);
+        private LoraFilterOptions CurrentLoraFilterOptions() => new(
+            Enabled: ChkLoraFilterEnabled?.IsChecked != false,
+            StripArtistAndCredits: ChkLoraArtist?.IsChecked != false,
+            StripMetaAndQuality: ChkLoraMeta?.IsChecked != false,
+            StripCopyright: ChkLoraCopyright?.IsChecked != false,
+            StripCharacterNames: ChkLoraCharacter?.IsChecked != false,
+            CollapseTextNoise: ChkLoraTaxonomy?.IsChecked != false,
+            CollapseSpeciesTaxonomy: ChkLoraTaxonomy?.IsChecked != false);
+
+        private void LoraFilterOption_Changed(object s, RoutedEventArgs e)
+        {
+            if (!IsLoaded) return;
+            UpdateTagsPreview();
+            _saveSettingsTimer.Stop();
+            _saveSettingsTimer.Start();
+        }
 
         private void ChkSaverBothSites_Changed(object s, RoutedEventArgs e)
         {
@@ -164,6 +181,10 @@ namespace ArtFinder
             bool busy = _jobCts != null;
             BtnSaverStart.IsEnabled = !busy;
             BtnSaverStop.IsEnabled = busy && _jobName == SaverJobName && !_jobStopping;
+            BtnCleanerAnalyze.IsEnabled = !busy;
+            BtnCleanerSelectFreq.IsEnabled = !busy;
+            BtnCleanerClearSel.IsEnabled = !busy;
+            BtnCleanerRun.IsEnabled = !busy;
             BtnMirrorRun.IsEnabled = !busy;
             BtnJobStop.IsEnabled = busy && !_jobStopping;
         }
@@ -191,6 +212,221 @@ namespace ArtFinder
                 return null;
             }
             return path;
+        }
+
+        // ════════════════════════════════════════════════
+        //  ЧИСТКА LORA И ЧАСТОТНЫЙ АНАЛИЗАТОР ТЕГОВ ПАПКИ
+        // ════════════════════════════════════════════════
+        private const string CleanerJobName = "Чистка LoRA";
+
+        private sealed class CleanerTagRow : INotifyPropertyChanged
+        {
+            private bool _isSelected;
+
+            public CleanerTagRow(DatasetTagCleaner.TagFrequencyItem item)
+            {
+                Tag = item.Tag;
+                Count = item.Count;
+                Percent = item.Percent;
+                Ratio = item.Ratio;
+                IsSceneOrCountTag = item.IsSceneOrCountTag;
+                DisplayLabel = $"{item.Tag}  —  {item.Percent}% ({item.Count})" +
+                               (item.IsSceneOrCountTag ? "  [сцена/состав]" : "");
+            }
+
+            public string Tag { get; }
+            public int Count { get; }
+            public int Percent { get; }
+            public double Ratio { get; }
+            public bool IsSceneOrCountTag { get; }
+            public string DisplayLabel { get; }
+
+            public bool IsSelected
+            {
+                get => _isSelected;
+                set
+                {
+                    if (_isSelected == value) return;
+                    _isSelected = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsSelected)));
+                }
+            }
+
+            public event PropertyChangedEventHandler? PropertyChanged;
+        }
+
+        private readonly List<CleanerTagRow> _allCleanerRows = new();
+
+        private void ApplyCleanerListFilter()
+        {
+            if (LstCleanerTags == null || TxtCleanerPlaceholder == null) return;
+
+            string filter = (TxtCleanerFilter?.Text ?? "").Trim();
+            if (_allCleanerRows.Count == 0)
+            {
+                LstCleanerTags.ItemsSource = null;
+                TxtCleanerPlaceholder.Visibility = Visibility.Visible;
+                return;
+            }
+
+            TxtCleanerPlaceholder.Visibility = Visibility.Collapsed;
+            if (filter.Length == 0)
+            {
+                LstCleanerTags.ItemsSource = _allCleanerRows;
+            }
+            else
+            {
+                LstCleanerTags.ItemsSource = _allCleanerRows
+                    .Where(r => r.Tag.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
+        }
+
+        private void TxtCleanerFilter_TextChanged(object s, TextChangedEventArgs e) =>
+            ApplyCleanerListFilter();
+
+        private async Task<DatasetTagCleaner.AnalysisResult?> RunFolderAnalysisToUiAsync(string folder, bool recursive)
+        {
+            string mainTag = _mainTag;
+            var res = await Task.Run(() => DatasetTagCleaner.AnalyzeFolder(folder, mainTag, recursive));
+            _allCleanerRows.Clear();
+            foreach (var item in res.Tags)
+                _allCleanerRows.Add(new CleanerTagRow(item));
+
+            ApplyCleanerListFilter();
+            return res;
+        }
+
+        private async void BtnCleanerAnalyze_Click(object s, RoutedEventArgs e)
+        {
+            if (_jobCts != null) return;
+            string? folder = ResolveToolFolder();
+            if (folder == null) return;
+
+            try
+            {
+                BtnCleanerAnalyze.IsEnabled = false;
+                SetStatus("⏳ Анализ частоты тегов папки…");
+                var res = await RunFolderAnalysisToUiAsync(folder, ChkCleanerRecursive.IsChecked == true);
+                if (res == null) return;
+
+                LogCleaner.Clear();
+                AppendLog(LogCleaner, $"Папка: {folder}\r\nПроанализировано файлов .txt: {res.TotalFiles}, уникальных тегов: {res.Tags.Count}\r\n");
+                SetStatus($"✔ Анализ завершён: {res.TotalFiles} файлов .txt, {res.Tags.Count} уникальных тегов");
+            }
+            catch (Exception ex)
+            {
+                SetStatus($"❌ Анализ папки: {ex.Message}", error: true);
+            }
+            finally
+            {
+                UpdateToolButtons();
+            }
+        }
+
+        private async void BtnCleanerSelectFreq_Click(object s, RoutedEventArgs e)
+        {
+            if (_jobCts != null) return;
+            if (_allCleanerRows.Count == 0)
+            {
+                string? folder = ResolveToolFolder();
+                if (folder == null) return;
+                try
+                {
+                    await RunFolderAnalysisToUiAsync(folder, ChkCleanerRecursive.IsChecked == true);
+                }
+                catch (Exception ex)
+                {
+                    SetStatus($"❌ Анализ папки: {ex.Message}", error: true);
+                    return;
+                }
+            }
+
+            int selected = 0;
+            foreach (var row in _allCleanerRows)
+            {
+                if (row.Ratio >= 0.65 && !row.IsSceneOrCountTag)
+                {
+                    row.IsSelected = true;
+                    selected++;
+                }
+            }
+
+            SetStatus(selected > 0
+                ? $"✔ Отмечено постоянных признаков внешности (≥ 65%): {selected}"
+                : "ℹ Тегов внешности с частотой ≥ 65% не найдено (отметьте нужные теги вручную)");
+        }
+
+        private void BtnCleanerClearSel_Click(object s, RoutedEventArgs e)
+        {
+            foreach (var row in _allCleanerRows)
+                row.IsSelected = false;
+            SetStatus("Отметки сброшены.");
+            ClearStatusLater(2000);
+        }
+
+        private async void BtnCleanerRun_Click(object s, RoutedEventArgs e)
+        {
+            if (_jobCts != null) return;
+            string? folder = ResolveToolFolder();
+            if (folder == null) return;
+
+            var customRemove = _allCleanerRows
+                .Where(r => r.IsSelected)
+                .Select(r => r.Tag)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            var loraOpts = CurrentLoraFilterOptions();
+            bool recursive = ChkCleanerRecursive.IsChecked == true;
+            string mainTag = _mainTag;
+
+            SaveSettings();
+            var job = BeginJob(CleanerJobName, LogCleaner);
+            job.Log($"Папка: {folder}");
+            if (customRemove.Count > 0)
+                job.Log($"Дополнительно вырезаются отмеченные признаки персонажа ({customRemove.Count}): {string.Join(", ", customRemove)}");
+
+            try
+            {
+                var task = Task.Run(async () =>
+                {
+                    if (loraOpts.Enabled)
+                    {
+                        job.Report(0, 0, "подгрузка категорий тегов…");
+                        var scan = DatasetTagCleaner.AnalyzeFolder(folder, mainTag, recursive);
+                        if (scan.AllUniqueTags.Count > 0)
+                        {
+                            await TagCategoryCache.ResolveMissingFromE621Async(
+                                _http, scan.AllUniqueTags, BooruApi.BuildE621UserAgent(_e621Login), job.Token);
+                        }
+                    }
+
+                    var cleanOpt = new DatasetTagCleaner.CleanOptions(folder, recursive, mainTag, loraOpts, customRemove);
+                    return DatasetTagCleaner.CleanFolder(cleanOpt, job);
+                }, job.Token);
+
+                _activeJobTask = task;
+                var r = await task;
+
+                await RunFolderAnalysisToUiAsync(folder, recursive);
+
+                string msg = $"Чистка LoRA: обновлено {r.UpdatedFiles} из {r.TotalFiles} .txt, удалено вхождений тегов {r.RemovedTagInstances}, ошибок {r.Errors}";
+                SetStatus((r.Errors > 0 ? "⚠ " : "✔ ") + msg, error: r.Errors > 0);
+            }
+            catch (OperationCanceledException)
+            {
+                job.Log("\nОстановлено пользователем.");
+                SetStatus("Чистка LoRA остановлена.");
+            }
+            catch (Exception ex)
+            {
+                job.Log($"\nОШИБКА: {ex.Message}");
+                SetStatus($"❌ Чистка LoRA: {ex.Message}", error: true);
+            }
+            finally
+            {
+                EndJob();
+            }
         }
 
         // ════════════════════════════════════════════════
@@ -238,7 +474,7 @@ namespace ArtFinder
         }
 
         // ════════════════════════════════════════════════
-        //  СКАЧАТЬ ВСЁ (ОДИН ИЛИ ОБА САЙТА ПАРАЛЛЕЛЬНО + ДЕДУПЛИКАЦИЯ)
+        //  СКАЧАТЬ ВСЁ (БЕЗ ЛИМИТОВ, ОДИН ИЛИ ОБА САЙТА ПАРАЛЛЕЛЬНО + ДЕДУПЛИКАЦИЯ)
         // ════════════════════════════════════════════════
         private const string SaverJobName = "Скачать всё";
         private const int Rule34PageSize = 42;
@@ -252,7 +488,8 @@ namespace ArtFinder
             bool DedupByContentAndTags,
             bool FromCurrent,
             bool SkipExisting,
-            int Limit,
+            SaverPostFilterOptions PostFilter,
+            LoraFilterOptions LoraFilter,
             string Folder,
             string MainTag,
             string MirrorSuffix,
@@ -262,8 +499,7 @@ namespace ArtFinder
 
         private sealed class SaverStats
         {
-            public int Saved, Duplicates, Skipped, Hidden, Existing, Errors, ErrorsInRow;
-            public int ReservedSlots;
+            public int Saved, Duplicates, Skipped, FilteredOut, Hidden, Existing, Errors;
         }
 
         internal static SearchInfo? ParseSearch(string url)
@@ -331,6 +567,7 @@ namespace ArtFinder
         private void UpdateSaverStats(SaverStats st)
         {
             int skippedTotal = Volatile.Read(ref st.Skipped) +
+                               Volatile.Read(ref st.FilteredOut) +
                                Volatile.Read(ref st.Hidden) +
                                Volatile.Read(ref st.Existing);
             TxtSaverStats.Text = $"Сохранено: {Volatile.Read(ref st.Saved)}  ·  " +
@@ -410,7 +647,6 @@ namespace ArtFinder
             }
             else if (openSearch != null)
             {
-                // Если пользователь вручную изменил теги в поле, используем их и начинаем с 1-й страницы
                 bool sameTags = string.Equals(manualTags, openSearch.Tags, StringComparison.OrdinalIgnoreCase) || manualTags.Length == 0;
                 search = sameTags ? openSearch : new SearchInfo(openSearch.Site, manualTags, openSearch.Site == "e621" ? 1 : 0);
             }
@@ -424,16 +660,15 @@ namespace ArtFinder
                 return;
             }
 
-            int limit = int.TryParse(TxtSaverLimit.Text, out var l) && l > 0 ? l : 0;
-            if (search.Tags.Length == 0 && limit == 0)
-            {
-                SetStatus("⚠ Поиск без тегов — это все посты сайта. Задайте теги или ограничение «Не больше».", error: true);
-                return;
-            }
-
             string mirrorSuffix = DatasetMirror.IsValidSuffix(TxtMirrorSuffix.Text.Trim())
                 ? TxtMirrorSuffix.Text.Trim()
                 : DatasetMirror.DefaultSuffix;
+
+            var postFilter = new SaverPostFilterOptions(
+                SkipComicsAndSpeechBubbles: ChkSaverSkipComics.IsChecked == true,
+                SkipSketchesMonochrome3D: ChkSaverSkipSketches.IsChecked == true);
+
+            var loraFilter = CurrentLoraFilterOptions();
 
             var job = BeginJob(SaverJobName, LogSaver);
             var st = new SaverStats();
@@ -453,7 +688,8 @@ namespace ArtFinder
                     ChkSaverDedup.IsChecked == true,
                     ChkSaverFromCurrent.IsChecked == true && !bothSites,
                     ChkSaverSkipExisting.IsChecked == true,
-                    limit,
+                    postFilter,
+                    loraFilter,
                     _savePath,
                     _mainTag,
                     mirrorSuffix,
@@ -468,7 +704,7 @@ namespace ArtFinder
                 await task;
                 UpdateSaverStats(st);
 
-                int skippedTotal = st.Skipped + st.Hidden + st.Existing;
+                int skippedTotal = st.Skipped + st.FilteredOut + st.Hidden + st.Existing;
                 SetStatus($"✔ Скачать всё: сохранено {st.Saved}, дубликатов {st.Duplicates}, пропущено {skippedTotal}, ошибок {st.Errors}",
                           error: false);
             }
@@ -484,8 +720,9 @@ namespace ArtFinder
             }
             finally
             {
+                string filteredNote = st.FilteredOut > 0 ? $", отфильтровано по типу поста {st.FilteredOut}" : "";
                 string hiddenNote = st.Hidden > 0 ? $", скрыто без авторизации {st.Hidden}" : "";
-                job.Log($"\nИтого: сохранено уникальных {st.Saved}, дубликатов отсеяно {st.Duplicates}, уже было по имени {st.Existing}, видео {st.Skipped}{hiddenNote}, ошибок {st.Errors}");
+                job.Log($"\nИтого: сохранено уникальных {st.Saved}, дубликатов отсеяно {st.Duplicates}, уже было по имени {st.Existing}, видео {st.Skipped}{filteredNote}{hiddenNote}, ошибок {st.Errors}");
                 UpdateSaverStats(st);
                 EndJob();
             }
@@ -495,8 +732,7 @@ namespace ArtFinder
         {
             var ct = job.Token;
             string sitesDesc = o.BothSites ? "e621.net + rule34.xxx (параллельно)" : o.Search.Site;
-            job.Log($"Источник: {sitesDesc}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»" +
-                    (o.Limit > 0 ? $", лимит уникальных артов: {o.Limit}" : ""));
+            job.Log($"Источник: {sitesDesc}, теги: «{(o.Search.Tags.Length > 0 ? o.Search.Tags : "все посты")}»");
             job.Log($"Папка: {o.Folder}");
 
             Directory.CreateDirectory(o.Folder);
@@ -515,41 +751,20 @@ namespace ArtFinder
 
             if (dedup != null)
             {
-                job.Report(0, o.Limit, "расчёт контрольных сумм датасета…");
+                job.Report(0, 0, "расчёт контрольных сумм датасета…");
                 int indexed = await Task.Run(() =>
                     dedup.IndexExistingFolder(o.Folder, o.MainTag, o.MirrorSuffix, ct), ct);
                 if (indexed > 0)
                     job.Log($"Индекс дедупликации: проиндексировано {indexed} существующих артов в папке (хеши картинок + тегов).");
             }
 
-            job.Report(0, o.Limit, "получаю список…");
+            job.Report(0, 0, "получаю список…");
 
-            bool TryReserveSlot()
-            {
-                if (o.Limit <= 0) return true;
-                while (true)
-                {
-                    int cur = Volatile.Read(ref st.ReservedSlots);
-                    if (cur >= o.Limit) return false;
-                    if (Interlocked.CompareExchange(ref st.ReservedSlots, cur + 1, cur) == cur)
-                        return true;
-                }
-            }
-
-            void ReleaseSlot()
-            {
-                if (o.Limit > 0) Interlocked.Decrement(ref st.ReservedSlots);
-            }
-
-            bool IsLimitReached() => o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit;
-
-            async Task<bool> ProcessPostAsync(string siteTag, string id, int pageNo, Func<Task<BooruPost>> resolve)
+            async Task ProcessPostAsync(string siteTag, string id, int pageNo, Func<Task<BooruPost>> resolve)
             {
                 ct.ThrowIfCancellationRequested();
-                if (IsLimitReached()) return false;
 
                 string prefix = o.BothSites ? $"  [{siteTag}] #{id}" : $"  {id}";
-                bool slotReserved = false;
                 try
                 {
                     var post = await resolve();
@@ -565,116 +780,115 @@ namespace ArtFinder
                     }
                     else
                     {
-                        string path = new Uri(BooruApi.NormalizeUrl(post.FileUrl)).AbsolutePath;
-                        string ext = Path.GetExtension(path).ToLowerInvariant();
-                        string baseName = Path.GetFileNameWithoutExtension(path);
-                        string fileName = baseName + ext;
-
-                        // 1. Быстрый пропуск по совпадению имени файла на диске
-                        if (o.SkipExisting && existingFiles.ContainsKey(fileName))
+                        // Входной фильтр постов (комиксы / бабблы / скетчи / монохром / 3D)
+                        string? skipReason = null;
+                        if (o.PostFilter.SkipComicsAndSpeechBubbles || o.PostFilter.SkipSketchesMonochrome3D)
                         {
-                            Interlocked.Increment(ref st.Existing);
-                            job.Log($"{prefix} — уже сохранён ({fileName})");
+                            var rawTagParts = post.Tags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+                            skipReason = LoraTagFilter.CheckPostSkipReason(rawTagParts, o.PostFilter);
+                        }
+
+                        if (skipReason != null)
+                        {
+                            Interlocked.Increment(ref st.FilteredOut);
+                            job.Log($"{prefix} — пропуск ({skipReason})");
                         }
                         else
                         {
-                            // 2. Предпроверка контрольных сумм ДО скачивания картинки по сети (по MD5 из API/URL и хешу тегов)
-                            var tagSig = dedup != null
-                                ? DatasetDeduplicator.ComputeTagSignatureFromBooruTags(post.Tags, o.MainTag)
-                                : new DatasetDeduplicator.TagSignature("", Array.Empty<uint>());
+                            string path = new Uri(BooruApi.NormalizeUrl(post.FileUrl)).AbsolutePath;
+                            string ext = Path.GetExtension(path).ToLowerInvariant();
+                            string baseName = Path.GetFileNameWithoutExtension(path);
+                            string fileName = baseName + ext;
 
-                            string? preDup = dedup?.CheckDuplicateBeforeDownload(post.Md5, tagSig);
-                            if (preDup != null)
+                            // 1. Быстрый пропуск по совпадению имени файла на диске
+                            if (o.SkipExisting && existingFiles.ContainsKey(fileName))
                             {
-                                Interlocked.Increment(ref st.Duplicates);
-                                job.Log($"{prefix} — дубликат до загрузки ({preDup}), пропуск");
-                            }
-                            else if (!TryReserveSlot())
-                            {
-                                return false;
+                                Interlocked.Increment(ref st.Existing);
+                                job.Log($"{prefix} — уже сохранён ({fileName})");
                             }
                             else
                             {
-                                slotReserved = true;
+                                // 2. Предпроверка контрольных сумм ДО скачивания картинки по сети (по MD5 из API/URL и хешу тегов)
+                                var tagSig = dedup != null
+                                    ? DatasetDeduplicator.ComputeTagSignatureFromBooruTags(post.Tags, o.MainTag)
+                                    : new DatasetDeduplicator.TagSignature("", Array.Empty<uint>());
 
-                                // Если имя файла занято ДРУГИМ уникальным артом (например, редкое короткое имя на rule34),
-                                // добавляем суффикс сайта и ID, чтобы не затереть чужой файл.
-                                if (!existingFiles.TryAdd(fileName, 0))
+                                string? preDup = dedup?.CheckDuplicateBeforeDownload(post.Md5, tagSig);
+                                if (preDup != null)
                                 {
-                                    if (o.SkipExisting && dedup == null)
-                                    {
-                                        ReleaseSlot();
-                                        slotReserved = false;
-                                        Interlocked.Increment(ref st.Existing);
-                                        job.Log($"{prefix} — уже сохранён");
-                                        return o.Limit == 0 || Volatile.Read(ref st.Saved) < o.Limit;
-                                    }
-                                    baseName = $"{baseName}_{siteTag}_{id}";
-                                    fileName = baseName + ext;
-                                    existingFiles.TryAdd(fileName, 0);
+                                    Interlocked.Increment(ref st.Duplicates);
+                                    job.Log($"{prefix} — дубликат до загрузки ({preDup}), пропуск");
                                 }
-
-                                string imgPath = Path.Combine(o.Folder, fileName);
-                                var (tempPart, actualMd5) = await DownloadImageToTempPartWithMd5Async(
-                                    post.FileUrl, imgPath, o.Rule34CookieHeader, ct);
-
-                                try
+                                else
                                 {
-                                    // 3. Финальная сверка после загрузки: точный MD5 потока + визуальный dHash + контрольная сумма тегов
-                                    string? postDup = null;
-                                    if (dedup != null)
+                                    // Если имя файла занято ДРУГИМ уникальным артом, добавляем суффикс сайта и ID, чтобы не затереть чужой файл
+                                    if (!existingFiles.TryAdd(fileName, 0))
                                     {
-                                        ulong? visualHash = await dedup.ComputeVisualDHashAsync(tempPart);
-                                        postDup = dedup.TryRegisterOrFindDuplicate($"{siteTag}#{id}", actualMd5, visualHash, tagSig);
+                                        if (o.SkipExisting && dedup == null)
+                                        {
+                                            Interlocked.Increment(ref st.Existing);
+                                            job.Log($"{prefix} — уже сохранён");
+                                            return;
+                                        }
+                                        baseName = $"{baseName}_{siteTag}_{id}";
+                                        fileName = baseName + ext;
+                                        existingFiles.TryAdd(fileName, 0);
                                     }
 
-                                    if (postDup != null)
+                                    string imgPath = Path.Combine(o.Folder, fileName);
+                                    var (tempPart, actualMd5) = await DownloadImageToTempPartWithMd5Async(
+                                        post.FileUrl, imgPath, o.Rule34CookieHeader, ct);
+
+                                    try
                                     {
-                                        existingFiles.TryRemove(fileName, out _);
-                                        ReleaseSlot();
-                                        slotReserved = false;
-                                        Interlocked.Increment(ref st.Duplicates);
-                                        job.Log($"{prefix} — дубликат ({postDup}), отброшен");
+                                        // 3. Финальная сверка после загрузки: точный MD5 потока + визуальный dHash + контрольная сумма тегов
+                                        string? postDup = null;
+                                        if (dedup != null)
+                                        {
+                                            ulong? visualHash = await dedup.ComputeVisualDHashAsync(tempPart);
+                                            postDup = dedup.TryRegisterOrFindDuplicate($"{siteTag}#{id}", actualMd5, visualHash, tagSig);
+                                        }
+
+                                        if (postDup != null)
+                                        {
+                                            existingFiles.TryRemove(fileName, out _);
+                                            Interlocked.Increment(ref st.Duplicates);
+                                            job.Log($"{prefix} — дубликат ({postDup}), отброшен");
+                                        }
+                                        else
+                                        {
+                                            File.Move(tempPart, imgPath, overwrite: true);
+                                            int removed = await WriteCaptionAsync(
+                                                Path.Combine(o.Folder, baseName + ".txt"),
+                                                post.Tags, o.MainTag, o.LoraFilter, post.TagCategories);
+                                            existingFiles.TryAdd(baseName + ".txt", 0);
+                                            Interlocked.Increment(ref st.Saved);
+                                            job.Log($"{prefix} — сохранён" + (removed > 0 ? $" (очищено мусорных тегов: {removed})" : ""));
+                                        }
                                     }
-                                    else
+                                    finally
                                     {
-                                        File.Move(tempPart, imgPath, overwrite: true);
-                                        int removed = await WriteCaptionAsync(Path.Combine(o.Folder, baseName + ".txt"), post.Tags, o.MainTag);
-                                        existingFiles.TryAdd(baseName + ".txt", 0);
-                                        Interlocked.Increment(ref st.Saved);
-                                        slotReserved = false;
-                                        job.Log($"{prefix} — сохранён" + (removed > 0 ? $" (исключено запрещённых тегов: {removed})" : ""));
+                                        try { if (File.Exists(tempPart)) File.Delete(tempPart); } catch { }
                                     }
-                                }
-                                finally
-                                {
-                                    try { if (File.Exists(tempPart)) File.Delete(tempPart); } catch { }
                                 }
                             }
                         }
                     }
-                    Interlocked.Exchange(ref st.ErrorsInRow, 0);
                 }
                 catch (BooruApiException apiEx) when (apiEx.IsAuthError)
                 {
-                    if (slotReserved) ReleaseSlot();
                     throw;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    if (slotReserved) ReleaseSlot();
                     Interlocked.Increment(ref st.Errors);
                     job.Log($"{prefix} — ошибка: {DescribeError(ex)}");
-                    if (Interlocked.Increment(ref st.ErrorsInRow) >= 10)
-                        throw new InvalidOperationException($"10 ошибок подряд ({DescribeError(ex)})");
                 }
 
                 int savedNow = Volatile.Read(ref st.Saved);
                 int dupNow = Volatile.Read(ref st.Duplicates);
                 string dupText = dupNow > 0 ? $" · дубликатов {dupNow}" : "";
-                job.Report(savedNow, o.Limit, $"сохранено {savedNow}" +
-                                              (o.Limit > 0 ? $" из {o.Limit}" : "") + dupText);
-                return o.Limit == 0 || savedNow < o.Limit;
+                job.Report(savedNow, 0, $"сохранено {savedNow}{dupText}");
             }
 
             if (o.BothSites)
@@ -714,7 +928,6 @@ namespace ArtFinder
 
                 await Task.WhenAll(e6Task, r34Task);
 
-                // Если упали оба источника и ничего не сохранилось — пробрасываем ошибку наверх
                 if (e6Err != null && r34Err != null && st.Saved == 0)
                     throw new AggregateException(e6Err, r34Err);
             }
@@ -732,46 +945,30 @@ namespace ArtFinder
             }
         }
 
-        private delegate Task<bool> PostHandler(string id, int pageNo, Func<Task<BooruPost>> resolve);
+        private delegate Task PostHandler(string id, int pageNo, Func<Task<BooruPost>> resolve);
 
         private async Task DownloadBatchParallelAsync(
             IReadOnlyList<BooruPost> posts,
             int currentPage,
-            SaverOptions o,
             SaverStats st,
             PostHandler handle,
             CancellationToken ct)
         {
-            using var pageCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var parallelOpts = new ParallelOptions
             {
                 MaxDegreeOfParallelism = CdnParallelism,
-                CancellationToken = pageCts.Token
+                CancellationToken = ct
             };
 
-            try
+            await Parallel.ForEachAsync(posts, parallelOpts, async (item, _) =>
             {
-                await Parallel.ForEachAsync(posts, parallelOpts, async (item, _) =>
-                {
-                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
-                    {
-                        await pageCts.CancelAsync();
-                        return;
-                    }
-
-                    bool more = await handle(item.Id.ToString(), currentPage, () => Task.FromResult(item));
-                    if (!more) await pageCts.CancelAsync();
-                });
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                // Достигнут лимит o.Limit внутри текущей пачки
-            }
+                await handle(item.Id.ToString(), currentPage, () => Task.FromResult(item));
+            });
 
             _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
         }
 
-        // ── e621: актуальный JSON API (массив постов) + параллельное скачивание с static1.e621.net ──
+        // ── e621: актуальный JSON API (массив постов) + батч-подгрузка категорий тегов + параллельная закачка ──
         private async Task RunE621SaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
         {
             var ct = job.Token;
@@ -779,18 +976,28 @@ namespace ArtFinder
             bool numeric = o.Search.Tags.Contains("order:", StringComparison.OrdinalIgnoreCase);
             int pageNo = o.FromCurrent ? o.Search.Start : 1;
             string pageParam = pageNo.ToString();
-            int limit = 75;
+            int batchSize = 75;
             bool first = true;
 
             while (true)
             {
-                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                ct.ThrowIfCancellationRequested();
                 if (!first) await Task.Delay(1050, ct);
                 first = false;
 
-                string url = $"https://e621.net/posts.json?limit={limit}&page={pageParam}&tags={Uri.EscapeDataString(o.Search.Tags)}";
+                string url = $"https://e621.net/posts.json?limit={batchSize}&page={pageParam}&tags={Uri.EscapeDataString(o.Search.Tags)}";
                 job.Log($"{pfx}Страница {pageNo}…");
-                string json = await FetchE621JsonAsync(url, ct);
+
+                string json;
+                try
+                {
+                    json = await FetchE621JsonAsync(url, ct);
+                }
+                catch (BooruApiException apiEx) when (apiEx.StatusCode == HttpStatusCode.Gone)
+                {
+                    job.Log($"{pfx}Достигнута последняя доступная страница поиска e621.");
+                    return;
+                }
 
                 var pagePosts = BooruApi.ParseE621PostList(json);
                 if (pagePosts.Count == 0)
@@ -799,31 +1006,33 @@ namespace ArtFinder
                     return;
                 }
 
-                long minId = pagePosts.Min(p => p.Id);
-                await DownloadBatchParallelAsync(pagePosts, pageNo, o, st, handle, ct);
-
-                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
+                if (o.LoraFilter.Enabled)
                 {
-                    job.Log($"{pfx}Достигнуто ограничение «Не больше».");
-                    return;
+                    var allPageTags = pagePosts
+                        .Where(p => !p.IsVideo && !string.IsNullOrEmpty(p.FileUrl))
+                        .SelectMany(p => p.Tags.Split("\n\n", StringSplitOptions.RemoveEmptyEntries));
+                    await TagCategoryCache.ResolveMissingFromE621Async(
+                        _http, allPageTags, BooruApi.BuildE621UserAgent(_e621Login), ct);
                 }
+
+                long minId = pagePosts.Min(p => p.Id);
+                await DownloadBatchParallelAsync(pagePosts, pageNo, st, handle, ct);
 
                 pageNo++;
                 if (numeric)
                 {
-                    if (pageNo > 750) { job.Log($"{pfx}e621 не отдаёт страницы дальше 750-й."); return; }
                     pageParam = pageNo.ToString();
                 }
                 else
                 {
                     if (minId <= 0) return;
                     pageParam = "b" + minId;
-                    limit = 320;
+                    batchSize = 320;
                 }
             }
         }
 
-        // ── rule34 (С КЛЮЧАМИ): официальный JSON API api.rule34.xxx + параллельная закачка ──
+        // ── rule34 (С КЛЮЧАМИ): официальный JSON API api.rule34.xxx (с fields=tag_info) + параллельная закачка ──
         private async Task RunRule34ApiSaverAsync(SaverOptions o, JobContext job, SaverStats st, PostHandler handle)
         {
             var ct = job.Token;
@@ -835,7 +1044,7 @@ namespace ArtFinder
 
             while (true)
             {
-                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                ct.ThrowIfCancellationRequested();
                 if (!first) await Task.Delay(500, ct);
                 first = false;
 
@@ -850,13 +1059,7 @@ namespace ArtFinder
                     return;
                 }
 
-                await DownloadBatchParallelAsync(pagePosts, displayPageNo, o, st, handle, ct);
-
-                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit)
-                {
-                    job.Log($"{pfx}Достигнуто ограничение «Не больше».");
-                    return;
-                }
+                await DownloadBatchParallelAsync(pagePosts, displayPageNo, st, handle, ct);
 
                 if (pagePosts.Count < batchSize)
                 {
@@ -878,7 +1081,7 @@ namespace ArtFinder
 
             while (true)
             {
-                if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                ct.ThrowIfCancellationRequested();
                 int pageNo = pid / Rule34PageSize + 1;
                 job.Log($"{pfx}Страница {pageNo}…");
                 string listUrl = $"https://rule34.xxx/index.php?page=post&s=list&tags={Uri.EscapeDataString(tags)}&pid={pid}";
@@ -911,14 +1114,15 @@ namespace ArtFinder
 
                 foreach (var id in ids)
                 {
-                    if (o.Limit > 0 && Volatile.Read(ref st.Saved) >= o.Limit) return;
+                    ct.ThrowIfCancellationRequested();
 
-                    bool more = await handle(id, pageNo, async () =>
+                    await handle(id, pageNo, async () =>
                     {
                         await Task.Delay(200, ct);
                         string postUrl = $"https://rule34.xxx/index.php?page=post&s=view&id={id}";
                         string? img = null;
                         string tagStr = "";
+                        IReadOnlyDictionary<string, TagCategory>? postCats = null;
 
                         if (!forceWebView)
                         {
@@ -935,21 +1139,16 @@ namespace ArtFinder
 
                         if (string.IsNullOrEmpty(img))
                         {
-                            (img, tagStr) = await Dispatcher.InvokeAsync(() => Rule34PostViaWebViewAsync(postUrl)).Task.Unwrap();
+                            (img, tagStr, postCats) = await Dispatcher.InvokeAsync(() => Rule34PostViaWebViewAsync(postUrl)).Task.Unwrap();
                         }
 
                         long numId = long.TryParse(id, out var parsedId) ? parsedId : 0;
                         bool isVid = BooruApi.IsVideoUrl(img);
                         string? md5 = BooruApi.TryExtractMd5FromUrl(img);
-                        return new BooruPost(numId, img, BooruApi.FormatSpaceSeparatedTags(tagStr), isVid, string.IsNullOrEmpty(img) && !isVid, md5);
+                        return new BooruPost(numId, img, BooruApi.FormatSpaceSeparatedTags(tagStr), isVid, string.IsNullOrEmpty(img) && !isVid, md5, postCats);
                     });
 
                     _ = Dispatcher.InvokeAsync(() => UpdateSaverStats(st));
-                    if (!more)
-                    {
-                        job.Log($"{pfx}Достигнуто ограничение «Не больше».");
-                        return;
-                    }
                 }
 
                 if (ids.Count < Rule34PageSize)
@@ -1034,7 +1233,7 @@ namespace ArtFinder
             return value.EnumerateArray().Select(v => v.GetString() ?? "").Where(v => v.Length > 0).ToList();
         }
 
-        private async Task<(string? Img, string Tags)> Rule34PostViaWebViewAsync(string url)
+        private async Task<(string? Img, string Tags, IReadOnlyDictionary<string, TagCategory>? Cats)> Rule34PostViaWebViewAsync(string url)
         {
             EnsureRule34Page();
             string script = "(async () => {" + Rule34ExtractFn +
@@ -1048,7 +1247,9 @@ namespace ArtFinder
             var v = await EvaluateInPageAsync(script);
             string img = v.TryGetProperty("img", out var i) ? i.GetString() ?? "" : "";
             string tags = v.TryGetProperty("tags", out var t) ? t.GetString() ?? "" : "";
-            return (img.Length > 0 ? img : null, tags);
+            var cats = ParseDomExtractedCategories(v);
+            if (cats != null) TagCategoryCache.Ingest(cats);
+            return (img.Length > 0 ? img : null, tags, cats);
         }
 
         // ════════════════════════════════════════════════
@@ -1060,9 +1261,17 @@ namespace ArtFinder
         {
             saverBothSites = ChkSaverBothSites.IsChecked == true,
             saverDedup = ChkSaverDedup.IsChecked == true,
+            saverSkipComics = ChkSaverSkipComics.IsChecked == true,
+            saverSkipSketches = ChkSaverSkipSketches.IsChecked == true,
             saverFromCurrent = ChkSaverFromCurrent.IsChecked == true,
             saverSkipExisting = ChkSaverSkipExisting.IsChecked == true,
-            saverLimit = TxtSaverLimit.Text.Trim(),
+            loraEnabled = ChkLoraFilterEnabled.IsChecked == true,
+            loraArtist = ChkLoraArtist.IsChecked == true,
+            loraMeta = ChkLoraMeta.IsChecked == true,
+            loraCopyright = ChkLoraCopyright.IsChecked == true,
+            loraCharacter = ChkLoraCharacter.IsChecked == true,
+            loraTaxonomy = ChkLoraTaxonomy.IsChecked == true,
+            cleanerRecursive = ChkCleanerRecursive.IsChecked == true,
             mirrorSuffix = TxtMirrorSuffix.Text.Trim(),
             mirrorRecursive = ChkMirrorRecursive.IsChecked == true,
             mirrorSwap = ChkMirrorSwap.IsChecked == true,
@@ -1077,9 +1286,20 @@ namespace ArtFinder
 
             ChkSaverBothSites.IsChecked = B("saverBothSites") ?? false;
             ChkSaverDedup.IsChecked = B("saverDedup") ?? true;
+            ChkSaverSkipComics.IsChecked = B("saverSkipComics") ?? true;
+            ChkSaverSkipSketches.IsChecked = B("saverSkipSketches") ?? false;
             ChkSaverFromCurrent.IsChecked = B("saverFromCurrent") ?? true;
             ChkSaverSkipExisting.IsChecked = B("saverSkipExisting") ?? true;
-            TxtSaverLimit.Text = S("saverLimit") ?? "";
+
+            ChkLoraFilterEnabled.IsChecked = B("loraEnabled") ?? true;
+            ChkLoraArtist.IsChecked = B("loraArtist") ?? true;
+            ChkLoraMeta.IsChecked = B("loraMeta") ?? true;
+            ChkLoraCopyright.IsChecked = B("loraCopyright") ?? true;
+            ChkLoraCharacter.IsChecked = B("loraCharacter") ?? true;
+            ChkLoraTaxonomy.IsChecked = B("loraTaxonomy") ?? true;
+
+            ChkCleanerRecursive.IsChecked = B("cleanerRecursive") ?? false;
+
             string suffix = S("mirrorSuffix") ?? "";
             TxtMirrorSuffix.Text = DatasetMirror.IsValidSuffix(suffix) ? suffix : DatasetMirror.DefaultSuffix;
             ChkMirrorRecursive.IsChecked = B("mirrorRecursive") ?? false;

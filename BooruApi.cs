@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Web;
+using ArtFinder.Tools;
 
 namespace ArtFinder
 {
@@ -28,14 +29,15 @@ namespace ArtFinder
         string Tags,
         bool IsVideo,
         bool IsHiddenOrDeleted,
-        string? Md5 = null);
+        string? Md5 = null,
+        IReadOnlyDictionary<string, TagCategory>? TagCategories = null);
 
     /// <summary>
     /// Актуальные протоколы API, авторизации и разбора ответов для e621.net и rule34.xxx (api.rule34.xxx).
     /// </summary>
     internal static class BooruApi
     {
-        public const string AppVersion = "3.2";
+        public const string AppVersion = "3.3";
 
         public static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".webm", ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".swf", ".flv" };
@@ -211,10 +213,11 @@ namespace ArtFinder
                            del.ValueKind == JsonValueKind.True;
 
             bool isHiddenOrDeleted = deleted || (string.IsNullOrEmpty(fileUrl) && !isVideo);
-            string tags = ExtractE621Tags(post);
+            string tags = ExtractE621Tags(post, out var categories);
+            if (categories != null) TagCategoryCache.Ingest(categories);
             md5 = NormalizeMd5(md5) ?? TryExtractMd5FromUrl(fileUrl);
 
-            return new BooruPost(id, fileUrl, tags, isVideo, isHiddenOrDeleted, md5);
+            return new BooruPost(id, fileUrl, tags, isVideo, isHiddenOrDeleted, md5, categories);
         }
 
         private static string? NormalizeMd5(string? raw) =>
@@ -270,8 +273,12 @@ namespace ArtFinder
             return null;
         }
 
-        public static string ExtractE621Tags(JsonElement post)
+        public static string ExtractE621Tags(JsonElement post) =>
+            ExtractE621Tags(post, out _);
+
+        public static string ExtractE621Tags(JsonElement post, out Dictionary<string, TagCategory>? categories)
         {
+            categories = null;
             if (!post.TryGetProperty("tags", out var tags)) return "";
 
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -300,19 +307,52 @@ namespace ArtFinder
             // 2. Старая схема: объект категорий {"general": [...], "artist": [...]}
             if (tags.ValueKind == JsonValueKind.Object)
             {
+                categories = new Dictionary<string, TagCategory>(StringComparer.OrdinalIgnoreCase);
                 foreach (var cat in tags.EnumerateObject())
                 {
                     if (cat.Value.ValueKind != JsonValueKind.Array) continue;
+                    TagCategory mapped = MapCategoryName(cat.Name);
                     foreach (var item in cat.Value.EnumerateArray())
                     {
                         if (item.ValueKind == JsonValueKind.String)
-                            AppendTag(item.GetString());
+                        {
+                            string? tv = item.GetString();
+                            AppendTag(tv);
+                            if (!string.IsNullOrWhiteSpace(tv) && mapped != TagCategory.Unknown)
+                                categories[TagCategoryCache.NormalizeKey(tv)] = mapped;
+                        }
                     }
                 }
             }
 
             return sb.ToString();
         }
+
+        public static TagCategory MapCategoryName(string? name) =>
+            (name ?? "").Trim().ToLowerInvariant() switch
+            {
+                "0" or "general" or "tag" => TagCategory.General,
+                "1" or "artist" => TagCategory.Artist,
+                "2" or "contributor" => TagCategory.Contributor,
+                "3" or "copyright" => TagCategory.Copyright,
+                "4" or "character" => TagCategory.Character,
+                "5" or "species" => TagCategory.Species,
+                "6" or "invalid" => TagCategory.Invalid,
+                "7" or "meta" or "metadata" => TagCategory.Meta,
+                "8" or "lore" => TagCategory.Lore,
+                _ => TagCategory.Unknown
+            };
+
+        public static TagCategory MapRule34TypeId(int typeId) =>
+            typeId switch
+            {
+                0 => TagCategory.General,
+                1 => TagCategory.Artist,
+                3 => TagCategory.Copyright,
+                4 => TagCategory.Character,
+                5 => TagCategory.Meta,
+                _ => TagCategory.General
+            };
 
         public static string DescribeE621HttpError(HttpStatusCode code, string? body, bool hasAuth)
         {
@@ -379,7 +419,7 @@ namespace ArtFinder
         public static string BuildRule34PostApiUrl(string postId, string userId, string apiKey)
         {
             var (u, k) = NormalizeRule34Credentials(userId, apiKey);
-            return $"https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1" +
+            return $"https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&fields=tag_info" +
                    $"&id={Uri.EscapeDataString(postId.Trim())}" +
                    $"&user_id={Uri.EscapeDataString(u)}&api_key={Uri.EscapeDataString(k)}";
         }
@@ -390,7 +430,7 @@ namespace ArtFinder
             string cleanTags = (tags ?? "").Trim();
             if (cleanTags.Equals("all", StringComparison.OrdinalIgnoreCase)) cleanTags = "";
 
-            var sb = new StringBuilder("https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1");
+            var sb = new StringBuilder("https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&fields=tag_info");
             sb.Append("&limit=").Append(Math.Clamp(limit, 1, 1000));
             sb.Append("&pid=").Append(Math.Max(0, pageIndex));
             if (cleanTags.Length > 0)
@@ -519,8 +559,55 @@ namespace ArtFinder
             bool isVideo = IsVideoUrl(fileUrl);
             bool isHidden = string.IsNullOrEmpty(fileUrl) && !isVideo;
             string? md5 = NormalizeMd5(TryGetString(el, "hash") ?? TryGetString(el, "md5")) ?? TryExtractMd5FromUrl(fileUrl);
+            var categories = ParseRule34TagInfo(el);
+            if (categories != null) TagCategoryCache.Ingest(categories);
 
-            return new BooruPost(id, fileUrl, FormatSpaceSeparatedTags(rawTags), isVideo, isHidden, md5);
+            return new BooruPost(id, fileUrl, FormatSpaceSeparatedTags(rawTags), isVideo, isHidden, md5, categories);
+        }
+
+        private static Dictionary<string, TagCategory>? ParseRule34TagInfo(JsonElement postEl)
+        {
+            if (!postEl.TryGetProperty("tag_info", out var ti)) return null;
+            var map = new Dictionary<string, TagCategory>(StringComparer.OrdinalIgnoreCase);
+
+            static TagCategory ReadTypeProp(JsonElement item)
+            {
+                if (!item.TryGetProperty("type", out var tp)) return TagCategory.Unknown;
+                if (tp.ValueKind == JsonValueKind.Number && tp.TryGetInt32(out int num))
+                    return MapRule34TypeId(num);
+                if (tp.ValueKind == JsonValueKind.String)
+                {
+                    string? s = tp.GetString();
+                    if (int.TryParse(s, out int n)) return MapRule34TypeId(n);
+                    return MapCategoryName(s);
+                }
+                return TagCategory.Unknown;
+            }
+
+            if (ti.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in ti.EnumerateObject())
+                {
+                    if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                    TagCategory cat = ReadTypeProp(prop.Value);
+                    string tagName = TryGetString(prop.Value, "name") ?? TryGetString(prop.Value, "tag") ?? prop.Name;
+                    if (!string.IsNullOrWhiteSpace(tagName) && cat != TagCategory.Unknown)
+                        map[TagCategoryCache.NormalizeKey(tagName)] = cat;
+                }
+            }
+            else if (ti.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in ti.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object) continue;
+                    string? tagName = TryGetString(item, "tag") ?? TryGetString(item, "name");
+                    TagCategory cat = ReadTypeProp(item);
+                    if (!string.IsNullOrWhiteSpace(tagName) && cat != TagCategory.Unknown)
+                        map[TagCategoryCache.NormalizeKey(tagName)] = cat;
+                }
+            }
+
+            return map.Count > 0 ? map : null;
         }
 
         // ── HTML-резерв для rule34 без API-ключей ──
@@ -550,8 +637,8 @@ namespace ArtFinder
             @"<textarea\b[^>]*(?:\bid\s*=\s*[""']tags[""']|\bname\s*=\s*[""']tags[""'])[^>]*>([\s\S]*?)</textarea>",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-        private static readonly Regex R34SidebarTagHrefRegex = new(
-            @"<li\b[^>]*\bclass\s*=\s*[""'][^""']*\btag-type-[^""']*[""'][^>]*>[\s\S]*?<a\b[^>]*\bhref\s*=\s*[""']([^""']*?\btags=[^""']+)[""']",
+        private static readonly Regex R34SidebarTagTypedRegex = new(
+            @"<li\b[^>]*\bclass\s*=\s*[""'][^""']*\btag-type-([a-z0-9_-]+)[^""']*[""'][^>]*>[\s\S]*?<a\b[^>]*\bhref\s*=\s*[""']([^""']*?\btags=[^""']+)[""']",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
         public static bool IsAntiBotChallengeHtml(string? html)
@@ -617,22 +704,29 @@ namespace ArtFinder
             {
                 tags = WebUtility.HtmlDecode(taMatch.Groups[1].Value).Trim();
             }
-            if (string.IsNullOrEmpty(tags))
+
+            // Всегда извлекаем категории тегов из боковой панели #tag-sidebar в кеш категорий
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var sidebarCats = new Dictionary<string, TagCategory>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in R34SidebarTagTypedRegex.Matches(html))
             {
-                var list = new List<string>();
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (Match m in R34SidebarTagHrefRegex.Matches(html))
+                string typeStr = m.Groups[1].Value;
+                string href = WebUtility.HtmlDecode(m.Groups[2].Value);
+                if (!Uri.TryCreate(baseUri, href, out var u)) continue;
+                var q = HttpUtility.ParseQueryString(u.Query);
+                if (q["s"] != "list") continue;
+                string? tg = q["tags"];
+                if (!string.IsNullOrEmpty(tg) && tg != "all" && tg != "video")
                 {
-                    string href = WebUtility.HtmlDecode(m.Groups[1].Value);
-                    if (!Uri.TryCreate(baseUri, href, out var u)) continue;
-                    var q = HttpUtility.ParseQueryString(u.Query);
-                    if (q["s"] != "list") continue;
-                    string? tg = q["tags"];
-                    if (!string.IsNullOrEmpty(tg) && tg != "all" && tg != "video" && seen.Add(tg))
-                        list.Add(tg);
+                    if (seen.Add(tg)) list.Add(tg);
+                    TagCategory cat = MapCategoryName(typeStr);
+                    if (cat != TagCategory.Unknown)
+                        sidebarCats[TagCategoryCache.NormalizeKey(tg)] = cat;
                 }
-                tags = string.Join(' ', list);
             }
+            if (sidebarCats.Count > 0) TagCategoryCache.Ingest(sidebarCats);
+            if (string.IsNullOrEmpty(tags)) tags = string.Join(' ', list);
 
             return (imgUrl, tags);
         }
